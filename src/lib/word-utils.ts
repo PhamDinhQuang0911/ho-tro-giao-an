@@ -1,15 +1,26 @@
 import JSZip from 'jszip';
 import { format, addDays, startOfWeek } from 'date-fns';
-import { GeneratedNLSContent, NLSProcessingOptions, ReflectionSettings, NlsColumnMode } from '../types';
+import {
+  GeneratedNLSContent,
+  NLSProcessingOptions,
+  ReflectionSettings,
+  NlsColumnMode,
+  ScheduleItem,
+  SigningDateMode,
+} from '../types';
 import { extractTextFromDocx, createIntegrationTextPrompt, generateCompetencyIntegration, injectNLSIntoDocx, extractBaseStyles } from './nls-utils';
+import {
+  computeFileSchedule,
+  ComputedFileSchedule,
+  isSubjectMatching,
+  isSubjectMatch,
+  normalizeSubjectName,
+  parseIsoDate,
+  parseWeekOffset,
+} from './schedule-calc';
 
-export interface ScheduleItem {
-  id: string;
-  dayOfWeek: number; // 0 (Sun) to 6 (Sat)
-  subject: string;
-  className: string;
-  period?: string;
-}
+export type { ScheduleItem };
+export { isSubjectMatching, isSubjectMatch, normalizeSubjectName };
 
 export interface HeaderFooterSettings {
   topLeft: string;
@@ -34,6 +45,7 @@ export interface ProcessingOptions {
   mergePeriods?: boolean;
   selectedClasses?: string[];
   weekStartDate?: Date;
+  excludedDates?: string[];
 }
 
 interface NlsOptions extends NLSProcessingOptions {
@@ -42,195 +54,41 @@ interface NlsOptions extends NLSProcessingOptions {
   nlsColumnMode?: NlsColumnMode;
 }
 
-/**
- * Chuẩn hóa tên môn học để so khớp thông minh (bỏ dấu tiếng Việt, ký tự đặc biệt, khoảng trắng).
- */
-export function normalizeSubjectName(str: string): string {
-  if (!str) return '';
-  let s = str.toLowerCase().trim();
-  s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  s = s.replace(/đ/g, 'd');
-  s = s.replace(/[^a-z0-9]/g, '');
-  return s;
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /**
- * So khớp môn học giữa TKB và giáo án, hỗ trợ tên viết tắt phổ biến trong trường học.
- */
-export function isSubjectMatching(subA?: string, subB?: string): boolean {
-  if (!subA || !subB) return false;
-  const aRaw = subA.trim().toLowerCase();
-  const bRaw = subB.trim().toLowerCase();
-  if (aRaw === bRaw) return true;
-
-  const a = normalizeSubjectName(subA);
-  const b = normalizeSubjectName(subB);
-  if (!a || !b) return false;
-  if (a === b) return true;
-
-  // Trùng một phần hoặc bắt đầu bằng
-  if (a.includes(b) || b.includes(a)) return true;
-
-  // Nhóm tên môn và từ viết tắt thường gặp
-  const aliasGroups: string[][] = [
-    // Hoạt động trải nghiệm
-    ['hdtn', 'tnhn', 'trainghiem', 'hoatdongtrainghiem', 'hoatdongtrainghiemhuongnghiep', 'trainghiemhuongnghiep', 'hdtn9', 'hdtn8', 'hdtn7', 'hdtn6', 'shdc', 'shl'],
-    // Toán
-    ['toan', 'toanhoc', 'daiso', 'hinhhoc', 'ds', 'hh', 'toan9', 'toan8', 'toan7', 'toan6'],
-    // Khoa học tự nhiên & Lý, Hóa, Sinh
-    ['khtn', 'khoahoctunhien', 'vatly', 'hoahoc', 'sinhhoc', 'vatli', 'ly', 'hoa', 'sinh', 'khtn9', 'khtn8', 'khtn7', 'khtn6'],
-    // Tin học
-    ['tin', 'tinhoc', 'tinhoc9', 'tinhoc8', 'tinhoc7', 'tinhoc6'],
-    // Ngữ văn
-    ['van', 'nguvan', 'nguvan9', 'nguvan8', 'nguvan7', 'nguvan6'],
-    // Tiếng Anh
-    ['anh', 'tienganh', 'tieng_anh', 'nn', 'ngoainngu', 'tiengnuocngoai', 'anh9', 'anh8', 'anh7', 'anh6', 'tienganh9', 'tienganh8', 'tienganh7', 'tienganh6'],
-    // Giáo dục công dân
-    ['gdcd', 'congdan', 'giaoduccongdan', 'gdcd9', 'gdcd8', 'gdcd7', 'gdcd6'],
-    // Giáo dục địa phương
-    ['gddp', 'giaoducdiaphuong', 'gddp9', 'gddp8', 'gddp7', 'gddp6'],
-    // Công nghệ
-    ['cn', 'congnghe', 'congnghe9', 'congnghe8', 'congnghe7', 'congnghe6'],
-    // Lịch sử & Địa lí
-    ['su', 'lichsu', 'sudia', 'lichsuvadiali', 'lichsudiali', 'su9', 'su8', 'su7', 'su6'],
-    ['dia', 'dialy', 'diali', 'sudia', 'lichsuvadiali', 'lichsudiali', 'dia9', 'dia8', 'dia7', 'dia6'],
-    // Giáo dục thể chất / Thể dục
-    ['td', 'theduc', 'giaoducthechat', 'gdtc', 'thechat', 'td9', 'td8', 'td7', 'td6'],
-    // Âm nhạc / Mỹ thuật
-    ['nhac', 'amnhac'],
-    ['mt', 'mythuat'],
-    // Khoa học xã hội
-    ['khxh', 'khoahocxahoi']
-  ];
-
-  for (const group of aliasGroups) {
-    const aInGroup = group.some(alias => a === alias || a.startsWith(alias) || alias.startsWith(a));
-    const bInGroup = group.some(alias => b === alias || b.startsWith(alias) || alias.startsWith(b));
-    if (aInGroup && bInGroup) return true;
-  }
-
-  return false;
-}
-
-export const isSubjectMatch = isSubjectMatching;
-
-/**
- * Generates the XML for the lesson plan header table.
+ * Generates the XML for the lesson plan header banner and teaching schedule.
  */
 function generateHeaderXml(options: ProcessingOptions, style: { font?: string, size?: string }) {
-  const { weekNumber, periodNumber, prepDate, schedule, subject, lessonCount, classOffsets, weekOffset, selectedClasses, weekStartDate } = options;
+  const { weekNumber, periodNumber, prepDate, schedule, subject, lessonCount, classOffsets, weekOffset, selectedClasses, weekStartDate, excludedDates } = options;
   const formattedPrepDate = format(prepDate, 'dd/MM/yyyy');
 
   const fontXml = style.font ? `<w:rFonts w:ascii="${style.font}" w:hAnsi="${style.font}" w:cs="${style.font}"/>` : '';
   const sizeXml = style.size ? `<w:sz w:val="${style.size}"/><w:szCs w:val="${style.size}"/>` : '<w:sz w:val="28"/><w:szCs w:val="28"/>';
 
-  // Calculate teaching dates: respect weekStartDate if provided, otherwise teaching week is the next week after prepDate
-  const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
-  const startOfTargetWeek = weekStartDate 
+  const rawOffset = parseWeekOffset(weekOffset, 0);
+  const startOfTargetWeek = weekStartDate
     ? startOfWeek(new Date(weekStartDate), { weekStartsOn: 1 })
     : addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * (1 + rawOffset));
-  const weeksToCalculate = 4; // Look ahead 4 weeks to handle delays
-  
-  const allAvailableSessionsByClass: Record<string, any[]> = {};
 
-  const getSessionsForWeek = (weekStart: Date, weekOffsetIdx: number) => {
-    const currentWeekNum = (parseInt(weekNumber) || 0) + weekOffsetIdx;
-    return schedule
-      .filter(s => isSubjectMatching(s.subject, subject))
-      .sort((a, b) => {
-        const dayA = a.dayOfWeek === 0 ? 7 : a.dayOfWeek;
-        const dayB = b.dayOfWeek === 0 ? 7 : b.dayOfWeek;
-        if (dayA !== dayB) return dayA - dayB;
-        return (a.period || '').localeCompare(b.period || '');
-      })
-      .map(s => {
-        const date = addDays(weekStart, s.dayOfWeek === 0 ? 6 : s.dayOfWeek - 1);
-        return { 
-          className: s.className, 
-          date: format(date, 'dd/MM/yyyy'), 
-          rawDate: date,
-          period: s.period,
-          weekNum: currentWeekNum.toString()
-        };
-      });
-  };
-
-  let classes = Array.from(new Set(schedule
-    .filter(s => isSubjectMatching(s.subject, subject))
-    .map(s => s.className)
-  ));
-  if (selectedClasses && selectedClasses.length > 0) {
-    const matched = classes.filter(c => selectedClasses.includes(c));
-    if (matched.length > 0) classes = matched;
-  }
-  if (classes.length === 0 && schedule.length > 0) {
-    classes = selectedClasses && selectedClasses.length > 0
-      ? selectedClasses
-      : Array.from(new Set(schedule.map(s => s.className)));
-  }
-
-  classes.forEach(className => {
-    let classSessions: any[] = [];
-    for (let i = 0; i < weeksToCalculate; i++) {
-      const weekStart = addDays(startOfTargetWeek, i * 7);
-      const sessions = getSessionsForWeek(weekStart, i);
-      classSessions = [...classSessions, ...sessions.filter(s => s.className === className)];
-    }
-    allAvailableSessionsByClass[className] = classSessions;
+  const computed = computeFileSchedule({
+    baseWeekStart: startOfTargetWeek,
+    baseWeekNumber: parseInt(weekNumber, 10) || 1,
+    basePPCT: parseInt(periodNumber, 10) || 1,
+    lessonCount: lessonCount || 1,
+    schedule,
+    subject,
+    selectedClasses,
+    classOffsets,
+    excludedDates,
   });
 
-  let earliestTeachingDate: Date | null = null;
-
-  const teachingSessions = classes.map(className => {
-    const allAvailableSessions = allAvailableSessionsByClass[className] || [];
-    
-    // Use per-class offset or default to 1
-    const startSessionIndex = classOffsets[className] || 1;
-    const startIndex = startSessionIndex - 1;
-    const selectedSessions = allAvailableSessions.slice(startIndex, startIndex + lessonCount);
-
-    // Track earliest date
-    selectedSessions.forEach(s => {
-      if (!earliestTeachingDate || s.rawDate < earliestTeachingDate) {
-        earliestTeachingDate = s.rawDate;
-      }
-    });
-
-    // Calculate weeks involved for this class
-    const weeksInvolved = new Set<string>();
-    selectedSessions.forEach(s => {
-      weeksInvolved.add(s.weekNum);
-    });
-
-    const dateToPeriods: Record<string, string[]> = {};
-    selectedSessions.forEach(s => {
-      if (!dateToPeriods[s.date]) dateToPeriods[s.date] = [];
-      if (s.period) dateToPeriods[s.date].push(s.period);
-    });
-
-    const displayDates = Object.entries(dateToPeriods).map(([date, periods]) => {
-      if (periods.length > 1) {
-        // Multiple sessions of THIS lesson plan on this day
-        return `${date} (${periods.join(', ')})`;
-      }
-      // Only one session of this lesson plan on this day, just show the date
-      return date;
-    });
-
-    return { className, dates: displayDates.join(', ') || 'N/A', weeksInvolved };
-  });
-
-  // Calculate global week display
-  const allWeeks = new Set<string>();
-  teachingSessions.forEach(s => s.weeksInvolved.forEach(w => allWeeks.add(w)));
-  const sortedWeeks = Array.from(allWeeks).sort((a, b) => (parseInt(a) || 0) - (parseInt(b) || 0));
-  const weekDisplay = sortedWeeks.join(', ') || weekNumber || '';
-
-  // Calculate global period display
-  const startPeriod = parseInt(periodNumber) || 0;
-  const periodDisplay = lessonCount > 1 
-    ? `${startPeriod} - ${startPeriod + lessonCount - 1}`
-    : periodNumber;
+  const weekDisplay = computed.weekRangeLabel || weekNumber || '';
 
   // Header Banner showing Tuần and Ngày soạn clearly
   const headerBannerXml = `
@@ -243,7 +101,7 @@ function generateHeaderXml(options: ProcessingOptions, style: { font?: string, s
       </w:pPr>
       <w:r>
         <w:rPr><w:b/>${fontXml}${sizeXml}</w:rPr>
-        <w:t>Tuần: ${weekDisplay}</w:t>
+        <w:t>Tuần: ${escapeXmlText(weekDisplay)}</w:t>
       </w:r>
       <w:r>
         <w:tab/>
@@ -254,29 +112,23 @@ function generateHeaderXml(options: ProcessingOptions, style: { font?: string, s
   `;
 
   let xml = '';
-  // Append schedule table or inline text based on createScheduleTable option
   if (options.createScheduleTable !== false) {
-    // Default: show header banner + detailed table
-    xml = headerBannerXml + generateScheduleTableXml(options, style);
+    xml = headerBannerXml + generateScheduleTableXml(options, style, computed);
   } else {
-    // Simple inline text: Tuần & Ngày soạn + Tiết X. Ngày dạy: ...
-    const allDates = teachingSessions
-      .flatMap(s => s.dates !== 'N/A' ? s.dates.split(', ') : []);
+    const allDates = computed.classes
+      .flatMap(c => (c.displayDates && c.displayDates !== 'N/A' ? c.displayDates.split(', ') : []));
     const uniqueDates = Array.from(new Set(allDates)).join(', ');
-    const startPeriodNum = parseInt(periodNumber) || 0;
-    const periodText = lessonCount > 1
-      ? 'Tiết ' + startPeriodNum + ' - ' + (startPeriodNum + lessonCount - 1) + '.'
-      : 'Tiết ' + startPeriodNum + '.';
+    const periodText = `Tiết ${computed.periodRangeLabel}.`;
     xml = headerBannerXml
         + '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="none" w:pos="9360"/></w:tabs></w:pPr>'
         + '<w:r><w:rPr><w:b/>' + fontXml + sizeXml + '<w:color w:val="0070C0"/></w:rPr>'
-        + '<w:t xml:space="preserve">' + periodText + '   </w:t></w:r>'
+        + '<w:t xml:space="preserve">' + escapeXmlText(periodText) + '   </w:t></w:r>'
         + '<w:r><w:rPr><w:b/>' + fontXml + sizeXml + '<w:color w:val="0070C0"/></w:rPr>'
-        + '<w:tab/><w:t>Ngày dạy: ' + uniqueDates + '</w:t></w:r></w:p>'
+        + '<w:tab/><w:t>Ngày dạy: ' + escapeXmlText(uniqueDates) + '</w:t></w:r></w:p>'
         + '<w:p><w:r><w:br w:type="textWrapping"/></w:r></w:p>';
   }
 
-  return { xml, earliestTeachingDate };
+  return { xml, earliestTeachingDate: computed.earliestTeachingDate || computed.firstTeachingWeekMonday };
 }
 
 function generateReflectionXml(
@@ -297,35 +149,28 @@ function generateReflectionXml(
 
   let signingDateStr = `ngày ...... tháng ...... năm ${settings.year || '2026'}`;
   
-  const mode = settings.signingDateMode || 
+  const mode: SigningDateMode = settings.signingDateMode || 
     (settings.autoSigningDate === false 
       ? (settings.customSigningDate ? 'custom' : 'blank') 
       : 'auto');
 
   if (mode === 'custom' && settings.customSigningDate) {
-    try {
-      const parts = settings.customSigningDate.split('-');
-      let d: Date;
-      if (parts.length === 3) {
-        d = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
-      } else {
-        d = new Date(settings.customSigningDate);
-      }
-      if (!isNaN(d.getTime())) {
-        signingDateStr = `ngày ${format(d, 'dd')} tháng ${format(d, 'MM')} năm ${format(d, 'yyyy')}`;
-      }
-    } catch (e) {
-      console.error('Failed to parse customSigningDate', e);
+    const parsedCustom = parseIsoDate(settings.customSigningDate);
+    if (parsedCustom) {
+      signingDateStr = `ngày ${format(parsedCustom, 'dd')} tháng ${format(parsedCustom, 'MM')} năm ${format(parsedCustom, 'yyyy')}`;
     }
+  } else if (mode === 'auto_prep_sat') {
+    const prepRef = fallbackPrepDate || new Date();
+    const prepWeekMonday = startOfWeek(prepRef, { weekStartsOn: 1 });
+    const signingDate = addDays(prepWeekMonday, 5);
+    signingDateStr = `ngày ${format(signingDate, 'dd')} tháng ${format(signingDate, 'MM')} năm ${format(signingDate, 'yyyy')}`;
   } else if (mode === 'auto') {
     let targetDate = earliestTeachingDate;
     if (!targetDate && fallbackPrepDate) {
-      const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
-      const startOfTargetWeek = addDays(startOfWeek(fallbackPrepDate, { weekStartsOn: 1 }), 7 * (1 + rawOffset));
-      targetDate = startOfTargetWeek;
+      const rawOffset = parseWeekOffset(weekOffset, 0);
+      targetDate = addDays(startOfWeek(fallbackPrepDate, { weekStartsOn: 1 }), 7 * (1 + rawOffset));
     } else if (!targetDate) {
-      const startOfTargetWeek = addDays(startOfWeek(new Date(), { weekStartsOn: 1 }), 7);
-      targetDate = startOfTargetWeek;
+      targetDate = addDays(startOfWeek(new Date(), { weekStartsOn: 1 }), 7);
     }
 
     if (targetDate) {
@@ -1005,8 +850,12 @@ function mergePeriodsByString(xml: string): string {
   return beforeBody + bodyOpen + outputNodes.join('') + bodyClose + afterBody;
 }
 
-function generateScheduleTableXml(options: ProcessingOptions, style: { font?: string, size?: string }) {
-  const { schedule, prepDate, classOffsets, weekOffset = 0, weekNumber, lessonCount = 1, weekStartDate, selectedClasses, subject } = options;
+function generateScheduleTableXml(
+  options: ProcessingOptions,
+  style: { font?: string; size?: string },
+  precomputed?: ComputedFileSchedule
+) {
+  const { schedule, prepDate, classOffsets, weekOffset = 0, weekNumber, lessonCount = 1, weekStartDate, selectedClasses, subject, excludedDates } = options;
 
   const fontXml = style.font ? `<w:rFonts w:ascii="${style.font}" w:hAnsi="${style.font}" w:cs="${style.font}"/>` : '';
   const sizeXml = style.size ? `<w:sz w:val="${style.size}"/><w:szCs w:val="${style.size}"/>` : '<w:sz w:val="24"/><w:szCs w:val="24"/>';
@@ -1024,92 +873,55 @@ function generateScheduleTableXml(options: ProcessingOptions, style: { font?: st
       <w:pPr><w:jc w:val="center"/></w:pPr>
       <w:r>
         <w:rPr>${bold ? '<w:b/>' : ''}<w:color w:val="${color}"/>${fontXml}${sizeXml}</w:rPr>
-        <w:t>${text}</w:t>
+        <w:t>${escapeXmlText(text)}</w:t>
       </w:r>
     </w:p>
   `;
 
-  // Apply weekStartDate or weekOffset: teaching week is the next week after prepDate
-  const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
-  const weekStart = weekStartDate 
+  const rawOffset = parseWeekOffset(weekOffset, 0);
+  const weekStart = weekStartDate
     ? startOfWeek(new Date(weekStartDate), { weekStartsOn: 1 })
     : addDays(startOfWeek(new Date(prepDate || new Date()), { weekStartsOn: 1 }), 7 * (1 + rawOffset));
 
+  const baseWeek = parseInt(weekNumber, 10) || 1;
+  const basePPCT = parseInt(options.periodNumber, 10) || 1;
+
+  const computed = precomputed || computeFileSchedule({
+    baseWeekStart: weekStart,
+    baseWeekNumber: baseWeek,
+    basePPCT,
+    lessonCount,
+    schedule,
+    subject,
+    selectedClasses,
+    classOffsets,
+    excludedDates,
+  });
+
   let rowsXml = '';
-  
-  const baseWeek = (parseInt(weekNumber) || 1) + rawOffset;
 
-  let activeSchedule = schedule ? schedule.filter(s => isSubjectMatching(s.subject, subject)) : [];
-  if (activeSchedule.length === 0 && schedule && schedule.length > 0) {
-    activeSchedule = schedule;
-  }
-  if (selectedClasses && selectedClasses.length > 0) {
-    const classFiltered = activeSchedule.filter(s => selectedClasses.includes(s.className));
-    if (classFiltered.length > 0) {
-      activeSchedule = classFiltered;
-    }
-  }
-
-  const basePPCT = parseInt(options.periodNumber) || 1;
-
-  if (activeSchedule && activeSchedule.length > 0) {
-    const sorted = [...activeSchedule].sort((a, b) => {
-      if (a.className !== b.className) return a.className.localeCompare(b.className);
-      const dayA = a.dayOfWeek === 0 ? 7 : a.dayOfWeek;
-      const dayB = b.dayOfWeek === 0 ? 7 : b.dayOfWeek;
-      if (dayA !== dayB) return dayA - dayB;
-      return (a.period || '').localeCompare(b.period || '');
-    });
-
-    const grouped: Record<string, ScheduleItem[]> = {};
-    sorted.forEach(item => {
-      if (!grouped[item.className]) grouped[item.className] = [];
-      grouped[item.className].push(item);
-    });
-
-    for (const [className, classItems] of Object.entries(grouped)) {
-      const startSessionIndex = (classOffsets && classOffsets[className]) ? classOffsets[className] : 1;
-      const n = classItems.length;
-      const startIndex = ((startSessionIndex - 1) % n + n) % n;
-      
-      const sessions: any[] = [];
-      for (let i = 0; i < lessonCount; i++) {
-        const currentIndex = (startIndex + i) % n;
-        const wrapCount = Math.floor((startIndex + i) / n);
-        
-        const item = classItems[currentIndex];
-        const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
-        const itemDate = addDays(weekStart, daysToAdd + wrapCount * 7);
-        
-        sessions.push({
-          ...item,
-          date: itemDate,
-          weekIndex: wrapCount
-        });
-      }
-
-      sessions.forEach((session, index) => {
-        const dateStr = format(session.date, 'dd/MM/yyyy');
-        const thuStr = session.dayOfWeek === 0 ? 'Chủ nhật' : `Thứ ${session.dayOfWeek + 1}`;
-        
-        const tkbNum = session.period ? session.period.replace(/\D/g, '') : '';
-        const ppctNum = basePPCT + index;
-        
+  if (computed.hasSchedule && computed.classes.length > 0) {
+    for (const cls of computed.classes) {
+      const totalRows = cls.sessions.length;
+      cls.sessions.forEach((session, index) => {
         const isFirstOfClass = index === 0;
-        
-        const sessionsInThisWeek = sessions.filter(s => s.weekIndex === session.weekIndex);
-        const isFirstOfWeekForClass = sessionsInThisWeek[0] === session;
-        
-        const tuanStr = isFirstOfWeekForClass ? `Tuần ${baseWeek + session.weekIndex}` : '';
+        const classMerge: 'restart' | 'continue' | null =
+          totalRows > 1 ? (isFirstOfClass ? 'restart' : 'continue') : null;
+
+        const isFirstOfWeek = index === 0 || cls.sessions[index - 1].weekNum !== session.weekNum;
+        const sameWeekCount = cls.sessions.filter(s => s.weekNum === session.weekNum).length;
+        const weekMerge: 'restart' | 'continue' | null =
+          sameWeekCount > 1 ? (isFirstOfWeek ? 'restart' : 'continue') : null;
+        const tuanStr = isFirstOfWeek ? `Tuần ${session.weekNum}` : '';
 
         rowsXml += `
           <w:tr>
-            <w:tc>${wTcPr(1000, isFirstOfClass ? 'restart' : 'continue')} ${isFirstOfClass ? wP(className, true) : '<w:p/>'}</w:tc>
-            <w:tc>${wTcPr(1500)} ${wP(thuStr, true)}</w:tc>
-            <w:tc>${wTcPr(2000)} ${wP(dateStr)}</w:tc>
-            <w:tc>${wTcPr(1500)} ${wP(ppctNum.toString())}</w:tc>
-            <w:tc>${wTcPr(1500)} ${wP(tkbNum.toString())}</w:tc>
-            <w:tc>${wTcPr(1500, isFirstOfWeekForClass ? 'restart' : 'continue')} ${isFirstOfWeekForClass ? wP(tuanStr, true, 'FF0000') : '<w:p/>'}</w:tc>
+            <w:tc>${wTcPr(1000, classMerge)} ${isFirstOfClass ? wP(cls.className, true) : '<w:p/>'}</w:tc>
+            <w:tc>${wTcPr(1500)} ${wP(session.dayLabel, true)}</w:tc>
+            <w:tc>${wTcPr(2000)} ${wP(session.dateStr)}</w:tc>
+            <w:tc>${wTcPr(1500)} ${wP(String(session.ppctNum))}</w:tc>
+            <w:tc>${wTcPr(1500)} ${wP(session.tkbLabel)}</w:tc>
+            <w:tc>${wTcPr(1500, weekMerge)} ${isFirstOfWeek ? wP(tuanStr, true, 'FF0000') : '<w:p/>'}</w:tc>
           </w:tr>
         `;
       });
@@ -1128,16 +940,18 @@ function generateScheduleTableXml(options: ProcessingOptions, style: { font?: st
         const dayOfWeek = itemDate.getDay();
         const thuStr = dayOfWeek === 0 ? 'Chủ nhật' : `Thứ ${dayOfWeek + 1}`;
         const isFirstOfClass = i === 0;
+        const classMerge: 'restart' | 'continue' | null =
+          lessonCount > 1 ? (isFirstOfClass ? 'restart' : 'continue') : null;
         const tuanStr = isFirstOfClass ? `Tuần ${baseWeek}` : '';
 
         rowsXml += `
           <w:tr>
-            <w:tc>${wTcPr(1000, isFirstOfClass ? 'restart' : 'continue')} ${isFirstOfClass ? wP(className, true) : '<w:p/>'}</w:tc>
+            <w:tc>${wTcPr(1000, classMerge)} ${isFirstOfClass ? wP(className, true) : '<w:p/>'}</w:tc>
             <w:tc>${wTcPr(1500)} ${wP(thuStr, true)}</w:tc>
             <w:tc>${wTcPr(2000)} ${wP(dateStr)}</w:tc>
             <w:tc>${wTcPr(1500)} ${wP(ppctNum.toString())}</w:tc>
             <w:tc>${wTcPr(1500)} ${wP((i + 1).toString())}</w:tc>
-            <w:tc>${wTcPr(1500, isFirstOfClass ? 'restart' : 'continue')} ${isFirstOfClass ? wP(tuanStr, true, 'FF0000') : '<w:p/>'}</w:tc>
+            <w:tc>${wTcPr(1500, classMerge)} ${isFirstOfClass ? wP(tuanStr, true, 'FF0000') : '<w:p/>'}</w:tc>
           </w:tr>
         `;
       }
@@ -1491,7 +1305,7 @@ export interface QuickSignOptions {
   approverName?: string;
   signingDate?: Date | string;
   autoSigningDate?: boolean;
-  signingDateMode?: 'auto' | 'custom' | 'blank';
+  signingDateMode?: SigningDateMode;
   customSigningDate?: string;
   prepDate?: Date;
   earliestTeachingDate?: Date | null;

@@ -18,6 +18,17 @@ export interface SubjectApproverConfig {
 
 export type SubjectApproversMap = Record<string, SubjectApproverConfig>;
 
+export type SigningDateMode = 'auto' | 'auto_prep_sat' | 'custom' | 'blank';
+export type PrepDateMode = 'same' | 'per_week';
+
+export interface ScheduleItem {
+  id: string;
+  dayOfWeek: number; // 0 (Sun) to 6 (Sat)
+  subject: string;
+  className: string;
+  period?: string;
+}
+
 export interface ReflectionSettings {
   enabled: boolean;
   title: string;
@@ -26,7 +37,7 @@ export interface ReflectionSettings {
   approverName: string;
   year: string;
   autoSigningDate?: boolean;
-  signingDateMode?: 'auto' | 'custom' | 'blank';
+  signingDateMode?: SigningDateMode;
   customSigningDate?: string;
   showReflection?: boolean;   // hiển thị phần Rút kinh nghiệm (dòng kẻ)
   showSigningDate?: boolean;  // hiển thị dòng "Ký duyệt, ngày..."
