@@ -86,6 +86,14 @@ export interface LessonPlanFileItem {
   classOffsets: Record<string, number>;
   signingDateMode?: 'auto' | 'custom' | 'blank';
   customSigningDate?: string;
+  prepDate?: string;
+  weekStartDate?: string;
+}
+
+function parseWeekOffset(val: string | number | undefined, defaultVal = 0): number {
+  if (val === undefined || val === null || val === '') return defaultVal;
+  const num = typeof val === 'number' ? val : parseInt(val);
+  return isNaN(num) ? defaultVal : num;
 }
 
 function computeNextFileConfig(
@@ -98,7 +106,7 @@ function computeNextFileConfig(
   const prevWeek = parseInt(prevConfig.weekNumber) || 0;
   const prevPeriod = parseInt(prevConfig.periodNumber) || 0;
   const prevCount = parseInt(prevConfig.lessonCount) || 1;
-  const prevWeekOffset = parseInt(prevConfig.weekOffset) || 1;
+  const prevWeekOffset = parseWeekOffset(prevConfig.weekOffset, 0);
 
   const nextPeriod = prevPeriod > 0 ? (prevPeriod + prevCount).toString() : '';
   const nextClassOffsets: Record<string, number> = {};
@@ -142,6 +150,7 @@ function computeNextFileConfig(
     lessonCount: prevConfig.lessonCount || '3',
     weekOffset: nextWeekOffset,
     classOffsets: nextClassOffsets,
+    prepDate: prevConfig.prepDate,
   };
 }
 
@@ -160,11 +169,18 @@ export function LessonPlanProcessor() {
   const [weekNumber, setWeekNumber] = useState('');
   const [periodNumber, setPeriodNumber] = useState('');
   const [prepDate, setPrepDate] = useState<Date>(new Date());
+  const [teachingWeekStart, setTeachingWeekStart] = useState<Date>(() => {
+    const now = new Date();
+    const day = now.getDay();
+    if (day === 6) return addDays(now, 2);
+    if (day === 0) return addDays(now, 1);
+    return startOfWeek(now, { weekStartsOn: 1 });
+  });
   const [selectedSubject, setSelectedSubject] = useState('');
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
   const [lessonCount, setLessonCount] = useState('3');
   const [createScheduleTable, setCreateScheduleTable] = useState(true);
-  const [weekOffset, setWeekOffset] = useState('1');
+  const [weekOffset, setWeekOffset] = useState('0');
   const [classOffsets, setClassOffsets] = useState<Record<string, number>>({});
   const [isProcessing, setIsProcessing] = useState(false);
   const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
@@ -357,6 +373,46 @@ export function LessonPlanProcessor() {
     setTimeout(() => URL.revokeObjectURL(url), 15000);
   };
 
+  const handlePrepDateChange = (date: Date) => {
+    setPrepDate(date);
+    const day = date.getDay();
+    if (day === 6) {
+      setTeachingWeekStart(addDays(date, 2));
+    } else if (day === 0) {
+      setTeachingWeekStart(addDays(date, 1));
+    } else {
+      setTeachingWeekStart(startOfWeek(date, { weekStartsOn: 1 }));
+    }
+  };
+
+  const getFileWeekStartDate = (item?: LessonPlanFileItem | null, index = 0): Date => {
+    const base = teachingWeekStart || startOfWeek(new Date(), { weekStartsOn: 1 });
+    if (!item) return addDays(base, index * 7);
+    if (item.weekStartDate) {
+      try {
+        const parts = item.weekStartDate.split('-');
+        if (parts.length === 3) {
+          const d = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
+          if (!isNaN(d.getTime())) return startOfWeek(d, { weekStartsOn: 1 });
+        }
+      } catch {}
+    }
+    const offset = parseWeekOffset(item.weekOffset, index);
+    return addDays(base, offset * 7);
+  };
+
+  const getFilePrepDate = (item?: LessonPlanFileItem | null): Date => {
+    if (!item || !item.prepDate) return prepDate;
+    try {
+      const parts = item.prepDate.split('-');
+      if (parts.length === 3) {
+        const d = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
+        if (!isNaN(d.getTime())) return d;
+      }
+    } catch {}
+    return prepDate;
+  };
+
   const getFileSigningDate = (fileItem?: LessonPlanFileItem | null) => {
     const item = fileItem || activeFile;
     const mode = item?.signingDateMode || activeSigningMode;
@@ -365,12 +421,15 @@ export function LessonPlanProcessor() {
       return `ngày ...... tháng ...... năm ${reflectionSettings.year || '2026'}`;
     }
 
+    const itemIdx = item ? files.findIndex(f => f.id === item.id) : activeFileIndex;
+    const safeIdx = itemIdx >= 0 ? itemIdx : 0;
+
     if (mode === 'custom') {
       let customDate = item?.customSigningDate;
       if (!customDate && reflectionSettings.customSigningDate) {
         if (item && files.length > 1) {
-          const file0Offset = parseInt(files[0]?.weekOffset || '1') || 1;
-          const currentOffset = parseInt(item.weekOffset || '1') || 1;
+          const file0Offset = parseWeekOffset(files[0]?.weekOffset, 0);
+          const currentOffset = parseWeekOffset(item.weekOffset, safeIdx);
           const weekDiff = currentOffset - file0Offset;
           if (weekDiff !== 0) {
             try {
@@ -407,51 +466,23 @@ export function LessonPlanProcessor() {
       }
     }
 
-    // mode === 'auto'
-    const offset = parseInt(item?.weekOffset || weekOffset || '1') || 1;
-    let targetDate: Date | null = null;
-    if (prepDate && selectedSubject && schedule.length > 0) {
-      const startOfTargetWeek = addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * offset);
-      const sessions = schedule
-        .filter(s => isSubjectMatching(s.subject, selectedSubject))
-        .sort((a, b) => {
-          const dayA = a.dayOfWeek === 0 ? 7 : a.dayOfWeek;
-          const dayB = b.dayOfWeek === 0 ? 7 : b.dayOfWeek;
-          return dayA - dayB;
-        });
-      if (sessions.length > 0) {
-        const s = sessions[0];
-        targetDate = addDays(startOfTargetWeek, s.dayOfWeek === 0 ? 6 : s.dayOfWeek - 1);
-      } else {
-        targetDate = startOfTargetWeek;
-      }
-    } else if (prepDate) {
-      targetDate = addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * offset);
-    } else {
-      targetDate = addDays(startOfWeek(new Date(), { weekStartsOn: 1 }), 7 * offset);
-    }
-
-    if (targetDate) {
-      const startOfTeachingWeek = startOfWeek(targetDate, { weekStartsOn: 1 });
-      const signingDate = addDays(startOfTeachingWeek, -2);
-      return `ngày ${format(signingDate, 'dd')} tháng ${format(signingDate, 'MM')} năm ${format(signingDate, 'yyyy')}`;
-    }
-
-    return `ngày ...... tháng ...... năm ${reflectionSettings.year || '2026'}`;
+    // mode === 'auto': Thứ 7 trước tuần dạy của file này
+    const weekStart = getFileWeekStartDate(item, safeIdx);
+    const signingDate = addDays(weekStart, -2);
+    return `ngày ${format(signingDate, 'dd')} tháng ${format(signingDate, 'MM')} năm ${format(signingDate, 'yyyy')}`;
   };
 
   const previewSigningDate = useMemo(() => {
     return getFileSigningDate(activeFile);
-  }, [files, activeFileIndex, activeFile, activeSigningMode, reflectionSettings.customSigningDate, reflectionSettings.year, prepDate, selectedSubject, schedule, weekOffset]);
+  }, [files, activeFileIndex, activeFile, activeSigningMode, reflectionSettings.customSigningDate, reflectionSettings.year, prepDate, teachingWeekStart, selectedSubject, schedule, weekOffset]);
 
   const calculatedDates = useMemo(() => {
     if (!prepDate || !selectedSubject || schedule.length === 0) return [];
     
-    const offset = parseInt(activeFile ? activeFile.weekOffset : weekOffset) || 1;
-    const startOfTargetWeek = addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * offset);
+    const startOfTargetWeek = getFileWeekStartDate(activeFile, activeFileIndex);
     const weeksToCalculate = 4; // Look ahead 4 weeks
     const count = parseInt(activeFile ? activeFile.lessonCount : lessonCount) || 1;
-    const currentWeekNumBase = parseInt(activeFile ? activeFile.weekNumber : weekNumber) || 0;
+    const currentWeekNumBase = parseInt(activeFile ? activeFile.weekNumber : weekNumber) || 1;
     
     const getSessionsForWeek = (weekStart: Date, weekOffsetIdx: number) => {
       const currentWeekNum = currentWeekNumBase + weekOffsetIdx;
@@ -501,7 +532,7 @@ export function LessonPlanProcessor() {
 
       return { className, date: displayDates.join(', ') || 'N/A' };
     });
-  }, [files, activeFileIndex, activeFile, prepDate, selectedSubject, schedule, selectedClasses, weekOffset, lessonCount, weekNumber, classOffsets]);
+  }, [files, activeFileIndex, activeFile, prepDate, teachingWeekStart, selectedSubject, schedule, selectedClasses, weekOffset, lessonCount, weekNumber, classOffsets]);
 
   const handleFilesSelected = (selectedFiles: FileList | File[]) => {
     const docxFiles = Array.from(selectedFiles).filter(f => f.name.toLowerCase().endsWith('.docx'));
@@ -610,10 +641,9 @@ export function LessonPlanProcessor() {
   };
 
   const getClassSessions = (className: string) => {
-    const offset = parseInt(activeFile ? activeFile.weekOffset : weekOffset) || 1;
-    const startOfTargetWeek = addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * offset);
+    const startOfTargetWeek = getFileWeekStartDate(activeFile, activeFileIndex);
     const weeksToCalculate = 4;
-    const currentWeekNumBase = parseInt(activeFile ? activeFile.weekNumber : weekNumber) || 0;
+    const currentWeekNumBase = parseInt(activeFile ? activeFile.weekNumber : weekNumber) || 1;
     let allSessions: any[] = [];
 
     for (let i = 0; i < weeksToCalculate; i++) {
@@ -664,8 +694,8 @@ export function LessonPlanProcessor() {
     if (!reflectionSettings.customSigningDate) return undefined;
     if (index > 0 && files.length > 1) {
       try {
-        const file0Offset = parseInt(files[0]?.weekOffset || '1') || 1;
-        const curOffset = parseInt(item.weekOffset || '1') || (index + 1);
+        const file0Offset = parseWeekOffset(files[0]?.weekOffset, 0);
+        const curOffset = parseWeekOffset(item.weekOffset, index);
         const diff = curOffset - file0Offset;
         const parts = reflectionSettings.customSigningDate.split('-');
         const d = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
@@ -738,15 +768,21 @@ export function LessonPlanProcessor() {
         const item = files[i];
         setLogs(prev => [...prev, `📂 [${i + 1}/${files.length}] Đang xử lý: ${item.file.name} (Tuần ${item.weekNumber}, Tiết ${item.periodNumber})...`]);
 
+        const filePrepDate = getFilePrepDate(item);
+        const fileWeekStart = getFileWeekStartDate(item, i);
+        const itemWeekOffset = parseWeekOffset(item.weekOffset, i);
+
         const options: ProcessingOptions = {
           weekNumber: item.weekNumber,
           periodNumber: item.periodNumber,
-          prepDate,
+          prepDate: filePrepDate,
+          weekStartDate: fileWeekStart,
           schedule: filteredSchedule,
+          selectedClasses: selectedClasses,
           subject: selectedSubject,
           lessonCount: parseInt(item.lessonCount) || 1,
           createScheduleTable: createScheduleTable,
-          weekOffset: parseInt(item.weekOffset) || (i + 1),
+          weekOffset: itemWeekOffset,
           classOffsets: item.classOffsets,
           mergePeriods: mergePeriods,
           headerFooter: hfSettings || undefined,
@@ -841,10 +877,11 @@ export function LessonPlanProcessor() {
         const item = files[i];
         setLogs(prev => [...prev, `🖋️ [${i + 1}/${files.length}] Đang ký: ${item.file.name}...`]);
 
+        const filePrepDate = getFilePrepDate(item);
+        const fileWeekStart = getFileWeekStartDate(item, i);
+
         let earliestTeachingDate: Date | null = null;
-        if (prepDate && selectedSubject && schedule.length > 0) {
-          const offset = parseInt(item.weekOffset) || (i + 1);
-          const startOfTargetWeek = addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * offset);
+        if (selectedSubject && schedule.length > 0) {
           const sessions = schedule
             .filter(s => isSubjectMatching(s.subject, selectedSubject))
             .sort((a, b) => {
@@ -854,7 +891,7 @@ export function LessonPlanProcessor() {
             });
           if (sessions.length > 0) {
             const s = sessions[0];
-            earliestTeachingDate = addDays(startOfTargetWeek, s.dayOfWeek === 0 ? 6 : s.dayOfWeek - 1);
+            earliestTeachingDate = addDays(fileWeekStart, s.dayOfWeek === 0 ? 6 : s.dayOfWeek - 1);
           }
         }
 
@@ -874,7 +911,7 @@ export function LessonPlanProcessor() {
             autoSigningDate: mode === 'auto',
             signingDateMode: mode,
             customSigningDate: getResolvedCustomSigningDate(item, i),
-            prepDate: prepDate,
+            prepDate: filePrepDate,
             earliestTeachingDate: earliestTeachingDate,
             signatureSpace: reflectionSettings.signatureSpace || 'spacious',
           },
@@ -949,8 +986,8 @@ export function LessonPlanProcessor() {
               </a>
             </CardHeader>
             <CardContent className="space-y-5">
-              {/* PHẦN 1: THÔNG TIN CHUNG MÔN HỌC & NGÀY SOẠN */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80">
+              {/* PHẦN 1: THÔNG TIN CHUNG MÔN HỌC, NGÀY SOẠN & TUẦN DẠY */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80">
                 <div className="space-y-2">
                   <Label htmlFor="subject-select" className="text-xs font-semibold text-slate-700">Môn học</Label>
                   <select
@@ -969,7 +1006,7 @@ export function LessonPlanProcessor() {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs font-semibold text-slate-700">Ngày soạn</Label>
-                    <span className="text-[10px] text-slate-500 font-medium">(Chung cho các tuần soạn)</span>
+                    <span className="text-[10px] text-slate-500 font-medium">(Chung các file)</span>
                   </div>
                   <Popover>
                     <PopoverTrigger
@@ -986,7 +1023,7 @@ export function LessonPlanProcessor() {
                       <Calendar
                         mode="single"
                         selected={prepDate}
-                        onSelect={(date) => date && setPrepDate(date)}
+                        onSelect={(date) => date && handlePrepDateChange(date)}
                         initialFocus
                         locale={vi}
                       />
@@ -994,7 +1031,38 @@ export function LessonPlanProcessor() {
                   </Popover>
                 </div>
 
-                <div className="md:col-span-2 flex items-center space-x-2 py-2 px-3 bg-white rounded-lg border border-slate-200">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-semibold text-slate-700">Tuần dạy File 1 (Thứ 2)</Label>
+                    <span className="text-[10px] text-emerald-600 font-semibold">Khớp báo giảng</span>
+                  </div>
+                  <Popover>
+                    <PopoverTrigger
+                      className={cn(
+                        buttonVariants({ variant: "outline" }),
+                        "w-full justify-start text-left font-normal bg-white h-10 text-sm",
+                        !teachingWeekStart && "text-muted-foreground"
+                      )}
+                    >
+                      <CalendarIcon className="mr-2 h-4 w-4 text-emerald-600" />
+                      {teachingWeekStart ? `Thứ 2, ${format(teachingWeekStart, 'dd/MM/yyyy')}` : <span>Chọn Thứ 2 đầu tuần</span>}
+                    </PopoverTrigger>
+                    <PopoverContent className="w-auto p-0" align="start">
+                      <Calendar
+                        mode="single"
+                        selected={teachingWeekStart}
+                        onSelect={(date) => date && setTeachingWeekStart(startOfWeek(date, { weekStartsOn: 1 }))}
+                        initialFocus
+                        locale={vi}
+                      />
+                    </PopoverContent>
+                  </Popover>
+                  <p className="text-[10px] text-slate-500 truncate">
+                    Tuần 1: {format(teachingWeekStart, 'dd/MM')} - {format(addDays(teachingWeekStart, 5), 'dd/MM/yyyy')}
+                  </p>
+                </div>
+
+                <div className="md:col-span-3 flex items-center space-x-2 py-2 px-3 bg-white rounded-lg border border-slate-200">
                   <Switch 
                     id="create-schedule-table"
                     checked={createScheduleTable}
@@ -1218,16 +1286,26 @@ export function LessonPlanProcessor() {
                           <div className="space-y-1">
                             <Label className="text-[11px] font-semibold text-slate-700">Khoảng cách tuần</Label>
                             <select
-                              className="flex h-8 w-full rounded-md border border-input bg-white px-2 text-xs"
+                              className="flex h-8 w-full rounded-md border border-input bg-white px-2 text-xs font-medium"
                               value={f.weekOffset}
                               onChange={(e) => handleFileChangeField(idx, 'weekOffset', e.target.value)}
                             >
-                              <option value="1">Tuần kế tiếp (Cách 1 tuần)</option>
-                              <option value="2">Cách 2 tuần</option>
-                              <option value="3">Cách 3 tuần</option>
-                              <option value="4">Cách 4 tuần</option>
+                              <option value="0">Cùng tuần File 1 ({format(teachingWeekStart, 'dd/MM')} - {format(addDays(teachingWeekStart, 5), 'dd/MM')})</option>
+                              <option value="1">Tuần kế tiếp (+1 tuần: {format(addDays(teachingWeekStart, 7), 'dd/MM')} - {format(addDays(teachingWeekStart, 12), 'dd/MM')})</option>
+                              <option value="2">Cách 2 tuần (+2 tuần: {format(addDays(teachingWeekStart, 14), 'dd/MM')} - {format(addDays(teachingWeekStart, 19), 'dd/MM')})</option>
+                              <option value="3">Cách 3 tuần (+3 tuần: {format(addDays(teachingWeekStart, 21), 'dd/MM')} - {format(addDays(teachingWeekStart, 26), 'dd/MM')})</option>
+                              <option value="4">Cách 4 tuần (+4 tuần: {format(addDays(teachingWeekStart, 28), 'dd/MM')} - {format(addDays(teachingWeekStart, 33), 'dd/MM')})</option>
                             </select>
                           </div>
+                        </div>
+
+                        <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-emerald-700 font-semibold flex items-center gap-1">
+                            📅 Lịch dạy: Thứ 2 ({format(getFileWeekStartDate(f, idx), 'dd/MM')}) đến Thứ 7 ({format(addDays(getFileWeekStartDate(f, idx), 5), 'dd/MM/yyyy')})
+                          </span>
+                          <span className="text-slate-500">
+                            Ngày soạn: <strong className="text-slate-700">{format(getFilePrepDate(f), 'dd/MM/yyyy')}</strong>
+                          </span>
                         </div>
                       </div>
                     ))}
