@@ -170,11 +170,7 @@ export function LessonPlanProcessor() {
   const [periodNumber, setPeriodNumber] = useState('');
   const [prepDate, setPrepDate] = useState<Date>(new Date());
   const [teachingWeekStart, setTeachingWeekStart] = useState<Date>(() => {
-    const now = new Date();
-    const day = now.getDay();
-    if (day === 6) return addDays(now, 2);
-    if (day === 0) return addDays(now, 1);
-    return startOfWeek(now, { weekStartsOn: 1 });
+    return addDays(startOfWeek(new Date(), { weekStartsOn: 1 }), 7);
   });
   const [selectedSubject, setSelectedSubject] = useState('');
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
@@ -375,14 +371,8 @@ export function LessonPlanProcessor() {
 
   const handlePrepDateChange = (date: Date) => {
     setPrepDate(date);
-    const day = date.getDay();
-    if (day === 6) {
-      setTeachingWeekStart(addDays(date, 2));
-    } else if (day === 0) {
-      setTeachingWeekStart(addDays(date, 1));
-    } else {
-      setTeachingWeekStart(startOfWeek(date, { weekStartsOn: 1 }));
-    }
+    // Ngày dạy là tuần kế tiếp của tuần soạn (Thứ 2 tuần sau)
+    setTeachingWeekStart(addDays(startOfWeek(date, { weekStartsOn: 1 }), 7));
   };
 
   const getFileWeekStartDate = (item?: LessonPlanFileItem | null, index = 0): Date => {
@@ -1034,7 +1024,7 @@ export function LessonPlanProcessor() {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs font-semibold text-slate-700">Tuần dạy File 1 (Thứ 2)</Label>
-                    <span className="text-[10px] text-emerald-600 font-semibold">Khớp báo giảng</span>
+                    <span className="text-[10px] text-emerald-600 font-semibold">Tuần kế tiếp tuần soạn</span>
                   </div>
                   <Popover>
                     <PopoverTrigger
@@ -1058,7 +1048,7 @@ export function LessonPlanProcessor() {
                     </PopoverContent>
                   </Popover>
                   <p className="text-[10px] text-slate-500 truncate">
-                    Tuần 1: {format(teachingWeekStart, 'dd/MM')} - {format(addDays(teachingWeekStart, 5), 'dd/MM/yyyy')}
+                    Dạy: {format(teachingWeekStart, 'dd/MM')} - {format(addDays(teachingWeekStart, 5), 'dd/MM/yyyy')} | Ký: Thứ 7 ({format(addDays(teachingWeekStart, -2), 'dd/MM/yyyy')})
                   </p>
                 </div>
 
@@ -1301,7 +1291,10 @@ export function LessonPlanProcessor() {
 
                         <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span className="text-emerald-700 font-semibold flex items-center gap-1">
-                            📅 Lịch dạy: Thứ 2 ({format(getFileWeekStartDate(f, idx), 'dd/MM')}) đến Thứ 7 ({format(addDays(getFileWeekStartDate(f, idx), 5), 'dd/MM/yyyy')})
+                            📅 Tuần dạy: Thứ 2 ({format(getFileWeekStartDate(f, idx), 'dd/MM')}) - Thứ 7 ({format(addDays(getFileWeekStartDate(f, idx), 5), 'dd/MM/yyyy')})
+                          </span>
+                          <span className="text-blue-700 font-semibold flex items-center gap-1">
+                            🖋️ Ký: Thứ 7 ({format(addDays(getFileWeekStartDate(f, idx), -2), 'dd/MM/yyyy')})
                           </span>
                           <span className="text-slate-500">
                             Ngày soạn: <strong className="text-slate-700">{format(getFilePrepDate(f), 'dd/MM/yyyy')}</strong>

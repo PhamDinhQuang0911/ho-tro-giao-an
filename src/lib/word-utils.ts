@@ -124,11 +124,11 @@ function generateHeaderXml(options: ProcessingOptions, style: { font?: string, s
   const fontXml = style.font ? `<w:rFonts w:ascii="${style.font}" w:hAnsi="${style.font}" w:cs="${style.font}"/>` : '';
   const sizeXml = style.size ? `<w:sz w:val="${style.size}"/><w:szCs w:val="${style.size}"/>` : '<w:sz w:val="28"/><w:szCs w:val="28"/>';
 
-  // Calculate teaching dates: respect weekStartDate if provided, otherwise apply weekOffset cleanly
+  // Calculate teaching dates: respect weekStartDate if provided, otherwise teaching week is the next week after prepDate
   const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
   const startOfTargetWeek = weekStartDate 
     ? startOfWeek(new Date(weekStartDate), { weekStartsOn: 1 })
-    : addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * rawOffset);
+    : addDays(startOfWeek(prepDate, { weekStartsOn: 1 }), 7 * (1 + rawOffset));
   const weeksToCalculate = 4; // Look ahead 4 weeks to handle delays
   
   const allAvailableSessionsByClass: Record<string, any[]> = {};
@@ -320,8 +320,8 @@ function generateReflectionXml(
   } else if (mode === 'auto') {
     let targetDate = earliestTeachingDate;
     if (!targetDate && fallbackPrepDate) {
-      const offset = weekOffset || 1;
-      const startOfTargetWeek = addDays(startOfWeek(fallbackPrepDate, { weekStartsOn: 1 }), 7 * offset);
+      const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
+      const startOfTargetWeek = addDays(startOfWeek(fallbackPrepDate, { weekStartsOn: 1 }), 7 * (1 + rawOffset));
       targetDate = startOfTargetWeek;
     } else if (!targetDate) {
       const startOfTargetWeek = addDays(startOfWeek(new Date(), { weekStartsOn: 1 }), 7);
@@ -1029,11 +1029,11 @@ function generateScheduleTableXml(options: ProcessingOptions, style: { font?: st
     </w:p>
   `;
 
-  // Apply weekStartDate or weekOffset so table dates match the preview (same as generateHeaderXml)
+  // Apply weekStartDate or weekOffset: teaching week is the next week after prepDate
   const rawOffset = typeof weekOffset === 'number' ? weekOffset : (parseInt(String(weekOffset)) || 0);
   const weekStart = weekStartDate 
     ? startOfWeek(new Date(weekStartDate), { weekStartsOn: 1 })
-    : addDays(startOfWeek(new Date(prepDate || new Date()), { weekStartsOn: 1 }), 7 * rawOffset);
+    : addDays(startOfWeek(new Date(prepDate || new Date()), { weekStartsOn: 1 }), 7 * (1 + rawOffset));
 
   let rowsXml = '';
   
