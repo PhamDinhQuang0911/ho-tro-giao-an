@@ -1,5 +1,5 @@
-import { addDays, format, startOfWeek } from 'date-fns';
-import { PrepDateMode, ScheduleItem, SigningDateMode } from '../types';
+import { addDays, differenceInCalendarDays, format, startOfWeek } from 'date-fns';
+import { ClassDelayConfig, ClassDelayMap, PrepDateMode, ScheduleItem, SigningDateMode } from '../types';
 
 export interface ClassSessionSlot {
   className: string;
@@ -14,6 +14,8 @@ export interface ClassSessionSlot {
   weekNum: number;
   rawSlotIdx: number;
   slotInWeek: number;
+  isMakeup?: boolean;
+  slotKey?: string;
 }
 
 export interface NextSlotRef {
@@ -24,6 +26,8 @@ export interface NextSlotRef {
   rawSlotIdx: number;
   slotInWeek: number;
   item: ScheduleItem;
+  isMakeup?: boolean;
+  slotKey?: string;
 }
 
 export interface ClassScheduleResult {
@@ -35,6 +39,9 @@ export interface ClassScheduleResult {
   nextSlot: NextSlotRef | null;
   remainingInLastWeek: number;
   lastWeekNumber: number;
+  delayedPeriods: number;
+  classSkippedDates: string[];
+  makeupCount: number;
 }
 
 export interface ComputedFileSchedule {
@@ -347,6 +354,162 @@ export interface ComputeFileScheduleParams {
   selectedClasses?: string[];
   classOffsets?: Record<string, number>;
   excludedDates?: string[];
+  classDelays?: ClassDelayMap;
+}
+
+interface TimelineSlot {
+  item: ScheduleItem;
+  date: Date;
+  isoDate: string;
+  weekDelta: number;
+  weekNum: number;
+  rawSlotIdx: number;
+  slotInWeek: number;
+  isMakeup: boolean;
+  sortWeight: number;
+  slotKey: string;
+}
+
+interface CandidateSkip {
+  isoDate: string;
+  sortWeight: number;
+  isClassSpecific: boolean;
+}
+
+function buildClassValidSlots(params: {
+  className: string;
+  subject: string;
+  classItems: ScheduleItem[];
+  weekStartMonday: Date;
+  baseWeekNumber: number;
+  minValidCount: number;
+  globalExcludedSet: Set<string>;
+  classDelay?: ClassDelayConfig;
+}): { validSlots: TimelineSlot[]; skips: CandidateSkip[] } {
+  const {
+    className,
+    subject,
+    classItems,
+    weekStartMonday,
+    baseWeekNumber,
+    minValidCount,
+    globalExcludedSet,
+    classDelay,
+  } = params;
+
+  const n = classItems.length;
+  if (n === 0) return { validSlots: [], skips: [] };
+
+  const classExcludedSet = new Set(classDelay?.excludedDates || []);
+  const totalExcludes = globalExcludedSet.size + classExcludedSet.size;
+  const weeksToScan = Math.min(
+    60,
+    Math.max(10, Math.ceil((minValidCount + totalExcludes + 6) / n) + 4)
+  );
+
+  interface RawCandidate {
+    item: ScheduleItem;
+    date: Date;
+    isoDate: string;
+    weekDelta: number;
+    weekNum: number;
+    isMakeup: boolean;
+    sortWeight: number;
+    origOrder: number;
+  }
+
+  const candidates: RawCandidate[] = [];
+  const skips: CandidateSkip[] = [];
+
+  for (let weekDelta = 0; weekDelta < weeksToScan; weekDelta++) {
+    for (let slotInWeekIdx = 0; slotInWeekIdx < n; slotInWeekIdx++) {
+      const item = classItems[slotInWeekIdx];
+      const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
+      const slotDate = addDays(weekStartMonday, weekDelta * 7 + daysToAdd);
+      const isoDate = toIsoDate(slotDate);
+      const sortWeight = getPeriodSortWeight(item.period);
+      const isGlobalSkipped = globalExcludedSet.has(isoDate);
+      const isClassSkipped = classExcludedSet.has(isoDate);
+
+      if (isGlobalSkipped || isClassSkipped) {
+        skips.push({
+          isoDate,
+          sortWeight,
+          isClassSpecific: isClassSkipped && !isGlobalSkipped,
+        });
+        continue;
+      }
+
+      candidates.push({
+        item,
+        date: slotDate,
+        isoDate,
+        weekDelta,
+        weekNum: baseWeekNumber + weekDelta,
+        isMakeup: false,
+        sortWeight,
+        origOrder: weekDelta * n + slotInWeekIdx,
+      });
+    }
+  }
+
+  const makeups = classDelay?.makeupSessions || [];
+  makeups.forEach((m, mi) => {
+    const parsed = parseIsoDate(m.isoDate);
+    if (!parsed) return;
+    const diffDays = differenceInCalendarDays(parsed, weekStartMonday);
+    if (diffDays < 0 || diffDays >= weeksToScan * 7) return;
+    const weekDelta = Math.floor(diffDays / 7);
+    const periodLabel = m.period?.trim() || 'Bù';
+    candidates.push({
+      item: {
+        id: `makeup-${m.isoDate}-${mi}`,
+        dayOfWeek: parsed.getDay(),
+        period: periodLabel,
+        className,
+        subject,
+      },
+      date: parsed,
+      isoDate: m.isoDate,
+      weekDelta,
+      weekNum: baseWeekNumber + weekDelta,
+      isMakeup: true,
+      sortWeight: m.period?.trim() ? getPeriodSortWeight(m.period) : 990 + mi,
+      origOrder: 100000 + mi,
+    });
+  });
+
+  candidates.sort((a, b) => {
+    if (a.isoDate !== b.isoDate) return a.isoDate.localeCompare(b.isoDate);
+    if (a.sortWeight !== b.sortWeight) return a.sortWeight - b.sortWeight;
+    return a.origOrder - b.origOrder;
+  });
+
+  const weekCounters: Record<number, number> = {};
+  const keyCounters: Record<string, number> = {};
+  const validSlots: TimelineSlot[] = candidates.map((c, idx) => {
+    const curInWeek = (weekCounters[c.weekDelta] || 0) + 1;
+    weekCounters[c.weekDelta] = curInWeek;
+
+    const baseKey = `${c.isoDate}|${c.isMakeup ? 'M' : 'R'}|${c.item.period || ''}`;
+    const occ = keyCounters[baseKey] || 0;
+    keyCounters[baseKey] = occ + 1;
+
+    return {
+      item: c.item,
+      date: c.date,
+      isoDate: c.isoDate,
+      weekDelta: c.weekDelta,
+      weekNum: c.weekNum,
+      rawSlotIdx: idx,
+      slotInWeek: curInWeek,
+      isMakeup: c.isMakeup,
+      sortWeight: c.sortWeight,
+      slotKey: `${baseKey}|${occ}`,
+    };
+  });
+
+  return { validSlots, skips };
 }
 
 /**
@@ -363,6 +526,7 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
     selectedClasses,
     classOffsets = {},
     excludedDates = [],
+    classDelays = {},
   } = params;
 
   const weekStartMonday = startOfWeek(baseWeekStart, { weekStartsOn: 1 });
@@ -407,6 +571,12 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
   let earliestTeachingDate: Date | null = null;
   let latestTeachingDate: Date | null = null;
 
+  const activeClassesForOffset = targetClasses.filter(
+    c => activeSchedule.some(s => s.className === c)
+  );
+  const allStartOffsets = activeClassesForOffset.map(c => Math.max(1, classOffsets[c] || 1));
+  const referenceOffset = activeClassesForOffset.length > 1 ? Math.min(...allStartOffsets) : 1;
+
   for (const className of targetClasses) {
     const classItems = sortScheduleItems(activeSchedule.filter(s => s.className === className));
     const n = classItems.length;
@@ -414,56 +584,37 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
 
     const startSessionIndex = Math.max(1, classOffsets[className] || 1);
     const needed = (startSessionIndex - 1) + safeCount + 1;
-    const maxRawSlots = Math.max(needed * 4, n * 60);
+    const classDelay = classDelays[className];
 
-    interface RawValidSlot {
-      item: ScheduleItem;
-      date: Date;
-      isoDate: string;
-      weekDelta: number;
-      weekNum: number;
-      rawSlotIdx: number;
-      slotInWeek: number;
-    }
-
-    const validSlots: RawValidSlot[] = [];
-    const candidateSkips: { isoDate: string; validCountAtPoint: number }[] = [];
-
-    for (let rawIdx = 0; rawIdx < maxRawSlots && validSlots.length < needed; rawIdx++) {
-      const weekDelta = Math.floor(rawIdx / n);
-      const slotInWeekIdx = rawIdx % n;
-      const item = classItems[slotInWeekIdx];
-      const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
-      const slotDate = addDays(weekStartMonday, weekDelta * 7 + daysToAdd);
-      const isoDate = toIsoDate(slotDate);
-
-      if (excludedSet.has(isoDate)) {
-        candidateSkips.push({ isoDate, validCountAtPoint: validSlots.length });
-        continue;
-      }
-
-      validSlots.push({
-        item,
-        date: slotDate,
-        isoDate,
-        weekDelta,
-        weekNum: baseWeekNumber + weekDelta,
-        rawSlotIdx: rawIdx,
-        slotInWeek: slotInWeekIdx + 1,
-      });
-    }
+    const { validSlots, skips } = buildClassValidSlots({
+      className,
+      subject,
+      classItems,
+      weekStartMonday,
+      baseWeekNumber,
+      minValidCount: needed,
+      globalExcludedSet: excludedSet,
+      classDelay,
+    });
 
     const startSlice = startSessionIndex - 1;
     const selectedRaw = validSlots.slice(startSlice, startSlice + safeCount);
     const nextRaw = validSlots[startSlice + safeCount] || null;
 
-    // Ghi nhận ngày nghỉ nằm trong khoảng từ slot đầu tiên đến slot cuối cùng được chọn (hoặc ngay đầu tuần)
+    const classSkippedDatesSet = new Set<string>();
     if (selectedRaw.length > 0) {
       const firstValidIdx = startSlice;
       const lastValidIdx = startSlice + selectedRaw.length;
-      for (const sk of candidateSkips) {
-        if (sk.validCountAtPoint >= firstValidIdx && sk.validCountAtPoint < lastValidIdx) {
-          skippedHolidaysSet.add(sk.isoDate);
+      for (const sk of skips) {
+        const validCountAtPoint = validSlots.filter(
+          vs => vs.isoDate < sk.isoDate || (vs.isoDate === sk.isoDate && vs.sortWeight < sk.sortWeight)
+        ).length;
+        if (validCountAtPoint >= firstValidIdx && validCountAtPoint < lastValidIdx) {
+          if (sk.isClassSpecific) {
+            classSkippedDatesSet.add(sk.isoDate);
+          } else {
+            skippedHolidaysSet.add(sk.isoDate);
+          }
         }
       }
     }
@@ -489,13 +640,16 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
         weekNum: slot.weekNum,
         rawSlotIdx: slot.rawSlotIdx,
         slotInWeek: slot.slotInWeek,
+        isMakeup: slot.isMakeup,
+        slotKey: slot.slotKey,
       };
     });
 
     const dateToPeriods: Record<string, string[]> = {};
     sessions.forEach(s => {
       if (!dateToPeriods[s.dateStr]) dateToPeriods[s.dateStr] = [];
-      if (s.item.period) dateToPeriods[s.dateStr].push(s.item.period);
+      const baseLabel = s.item.period ? (s.isMakeup ? `${s.item.period} (bù)` : s.item.period) : (s.isMakeup ? 'Dạy bù' : '');
+      if (baseLabel) dateToPeriods[s.dateStr].push(baseLabel);
     });
 
     const displayDates = Object.entries(dateToPeriods)
@@ -510,17 +664,17 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
     if (sessions.length > 0) {
       const lastSession = sessions[sessions.length - 1];
       lastWeekNumber = lastSession.weekNum;
-      const lastWeekStartRaw = lastSession.weekDelta * n;
-      const lastWeekEndRaw = (lastSession.weekDelta + 1) * n;
-      for (let r = lastSession.rawSlotIdx + 1; r < lastWeekEndRaw; r++) {
-        const item = classItems[r % n];
-        const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
-        const d = addDays(weekStartMonday, lastSession.weekDelta * 7 + daysToAdd);
-        if (!excludedSet.has(toIsoDate(d))) {
-          remainingInLastWeek++;
-        }
-      }
+      remainingInLastWeek = validSlots
+        .slice(startSlice + safeCount)
+        .filter(s => s.weekDelta === lastSession.weekDelta).length;
     }
+
+    const makeupCount = sessions.filter(s => s.isMakeup).length;
+    const classSkippedDates = Array.from(classSkippedDatesSet).sort();
+    const delayedPeriods =
+      activeClassesForOffset.length > 1
+        ? Math.max(0, startSessionIndex - referenceOffset)
+        : Math.max(0, (classDelay?.delayPeriods || 0) + classSkippedDates.length - makeupCount);
 
     const nextSlot: NextSlotRef | null = nextRaw
       ? {
@@ -531,6 +685,8 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
           rawSlotIdx: nextRaw.rawSlotIdx,
           slotInWeek: nextRaw.slotInWeek,
           item: nextRaw.item,
+          isMakeup: nextRaw.isMakeup,
+          slotKey: nextRaw.slotKey,
         }
       : null;
 
@@ -543,6 +699,9 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
       nextSlot,
       remainingInLastWeek,
       lastWeekNumber,
+      delayedPeriods,
+      classSkippedDates,
+      makeupCount,
     });
   }
 
@@ -568,31 +727,6 @@ export function computeFileSchedule(params: ComputeFileScheduleParams): Computed
   };
 }
 
-/**
- * Tính chính xác 1-based startSessionIndex cho một lớp khi mốc tuần mới là newBaseWeekStart
- * và cần bắt đầu đúng tại targetRawSlotIdx (tính theo gốc oldBaseWeekStart).
- */
-function countValidOffsetInNewBase(
-  classItems: ScheduleItem[],
-  newBaseWeekStart: Date,
-  targetNewRawSlotIdx: number,
-  excludedSet: Set<string>
-): number {
-  const n = classItems.length;
-  if (n === 0 || targetNewRawSlotIdx <= 0) return 1;
-  let validCount = 0;
-  for (let r = 0; r <= targetNewRawSlotIdx; r++) {
-    const weekDelta = Math.floor(r / n);
-    const item = classItems[r % n];
-    const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
-    const slotDate = addDays(newBaseWeekStart, weekDelta * 7 + daysToAdd);
-    if (!excludedSet.has(toIsoDate(slotDate))) {
-      validCount++;
-    }
-  }
-  return Math.max(1, validCount);
-}
-
 export interface NextFileChainParams {
   weekNumber: string;
   periodNumber: string;
@@ -604,7 +738,7 @@ export interface NextFileChainParams {
  * Tự động tính thông số nối tiếp chính xác cho giáo án kế tiếp từ giáo án trước đó:
  * - Giữ tuần có tiết dư (VD Đại 2t/tuần, GA1 3t tràn sang Tuần 3 → GA2 bắt đầu ở Tuần 3, tiết 2 của tuần)
  * - Không ép minNextWeekDelta >= 1 (hai bài ngắn có thể nằm trong cùng 1 tuần)
- * - Bảo toàn độ lệch giữa nhiều lớp khác nhau
+ * - Bảo toàn độ lệch giữa các lớp chậm tiết và cho phép dạy bù tự đuổi kịp tiến độ
  */
 export function computeNextFileParams(
   prevFile: ScheduleFileInput,
@@ -612,7 +746,8 @@ export function computeNextFileParams(
   schedule: ScheduleItem[],
   subject: string,
   selectedClasses: string[],
-  excludedDates: string[] = []
+  excludedDates: string[] = [],
+  classDelays: ClassDelayMap = {}
 ): NextFileChainParams {
   const prevWeek = parseInt(prevFile.weekNumber, 10) || 0;
   const prevPeriod = parseInt(prevFile.periodNumber, 10) || 0;
@@ -632,6 +767,7 @@ export function computeNextFileParams(
     selectedClasses,
     classOffsets: prevFile.classOffsets,
     excludedDates,
+    classDelays,
   });
 
   const classesWithNext = computed.classes.filter(c => c.nextSlot !== null);
@@ -664,13 +800,27 @@ export function computeNextFileParams(
       continue;
     }
     const classItems = sortScheduleItems(activeSchedule.filter(s => s.className === cls.className));
-    const targetNewRaw = cls.nextSlot.rawSlotIdx - minNextWeekDelta * cls.sessionsPerWeek;
-    nextClassOffsets[cls.className] = countValidOffsetInNewBase(
+    const { validSlots: nextTimeline } = buildClassValidSlots({
+      className: cls.className,
+      subject,
       classItems,
-      nextBaseWeekStart,
-      targetNewRaw,
-      excludedSet
-    );
+      weekStartMonday: nextBaseWeekStart,
+      baseWeekNumber: parseInt(nextWeekNum, 10) || 1,
+      minValidCount: cls.nextSlot.rawSlotIdx + cls.sessionsPerWeek + 4,
+      globalExcludedSet: excludedSet,
+      classDelay: classDelays[cls.className],
+    });
+
+    const targetSlot = cls.nextSlot;
+    let foundIdx = targetSlot.slotKey
+      ? nextTimeline.findIndex(s => s.slotKey === targetSlot.slotKey)
+      : -1;
+    if (foundIdx === -1) {
+      foundIdx = nextTimeline.findIndex(
+        s => s.isoDate === targetSlot.isoDate && s.isMakeup === !!targetSlot.isMakeup
+      );
+    }
+    nextClassOffsets[cls.className] = foundIdx >= 0 ? foundIdx + 1 : 1;
   }
 
   return {
@@ -692,7 +842,8 @@ export function rechainFileList<T extends ScheduleFileInput>(
   schedule: ScheduleItem[],
   subject: string,
   selectedClasses: string[],
-  excludedDates: string[] = []
+  excludedDates: string[] = [],
+  classDelays: ClassDelayMap = {}
 ): T[] {
   if (files.length <= 1 || startIndex < 0 || startIndex >= files.length - 1) {
     return files;
@@ -706,7 +857,8 @@ export function rechainFileList<T extends ScheduleFileInput>(
       schedule,
       subject,
       selectedClasses,
-      excludedDates
+      excludedDates,
+      classDelays
     );
     result[i] = {
       ...result[i],
@@ -837,6 +989,7 @@ export interface ClassDropdownSession {
   period?: string;
   tkbLabel: string;
   weekNum: number;
+  isMakeup?: boolean;
 }
 
 export function getClassDropdownSessions(params: {
@@ -847,8 +1000,18 @@ export function getClassDropdownSessions(params: {
   schedule: ScheduleItem[];
   subject: string;
   excludedDates?: string[];
+  classDelays?: ClassDelayMap;
 }): ClassDropdownSession[] {
-  const { className, baseWeekStart, baseWeekNumber, lessonCount, schedule, subject, excludedDates = [] } = params;
+  const {
+    className,
+    baseWeekStart,
+    baseWeekNumber,
+    lessonCount,
+    schedule,
+    subject,
+    excludedDates = [],
+    classDelays = {},
+  } = params;
   const weekStartMonday = startOfWeek(baseWeekStart, { weekStartsOn: 1 });
   const excludedSet = new Set(excludedDates);
 
@@ -858,28 +1021,26 @@ export function getClassDropdownSessions(params: {
   const n = classItems.length;
   if (n === 0) return [];
 
-  const weeksToScan = Math.max(6, Math.ceil((lessonCount + 4) / n) + 3);
-  const maxRaw = weeksToScan * n;
-  const results: ClassDropdownSession[] = [];
+  const minNeeded = Math.max(12, lessonCount + n * 4);
+  const { validSlots } = buildClassValidSlots({
+    className,
+    subject,
+    classItems,
+    weekStartMonday,
+    baseWeekNumber,
+    minValidCount: minNeeded,
+    globalExcludedSet: excludedSet,
+    classDelay: classDelays[className],
+  });
 
-  for (let rawIdx = 0; rawIdx < maxRaw; rawIdx++) {
-    const weekDelta = Math.floor(rawIdx / n);
-    const item = classItems[rawIdx % n];
-    const daysToAdd = item.dayOfWeek === 0 ? 6 : item.dayOfWeek - 1;
-    const slotDate = addDays(weekStartMonday, weekDelta * 7 + daysToAdd);
-    const iso = toIsoDate(slotDate);
-    if (excludedSet.has(iso)) continue;
-
-    results.push({
-      index: results.length + 1,
-      dayLabel: DAY_LABELS[item.dayOfWeek] || '',
-      dateStr: format(slotDate, 'dd/MM/yyyy'),
-      shortDate: format(slotDate, 'dd/MM'),
-      period: item.period,
-      tkbLabel: formatTkbPeriod(item.period),
-      weekNum: baseWeekNumber + weekDelta,
-    });
-  }
-
-  return results;
+  return validSlots.slice(0, minNeeded).map((slot, idx) => ({
+    index: idx + 1,
+    dayLabel: DAY_LABELS[slot.item.dayOfWeek] || '',
+    dateStr: format(slot.date, 'dd/MM/yyyy'),
+    shortDate: format(slot.date, 'dd/MM'),
+    period: slot.item.period,
+    tkbLabel: formatTkbPeriod(slot.item.period),
+    weekNum: slot.weekNum,
+    isMakeup: slot.isMakeup,
+  }));
 }

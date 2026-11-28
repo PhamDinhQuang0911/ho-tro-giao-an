@@ -8,7 +8,7 @@ import {
   Sparkles, Key, Eye, EyeOff, Terminal, Layout, PenTool, Coffee, Youtube, 
   UserCheck, Columns2, Columns3, TableProperties,
   Files, Plus, Trash2, ArrowUpDown, RefreshCw, Download, FileText,
-  ChevronUp, ChevronDown, AlertTriangle, CalendarOff, X
+  ChevronUp, ChevronDown, AlertTriangle, CalendarOff, X, Clock, RotateCcw
 } from 'lucide-react';
 import { SignatureModal } from './SignatureModal';
 import { AppendixManager } from './AppendixManager';
@@ -35,7 +35,7 @@ import { Calendar } from '@/components/ui/calendar';
 import { cn } from '@/lib/utils';
 import { vi } from 'date-fns/locale';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { SubjectType, GradeType, ReflectionSettings, SubjectApproversMap, NlsColumnMode, SigningDateMode, PrepDateMode } from '@/types';
+import { ClassDelayConfig, ClassDelayMap, SubjectType, GradeType, ReflectionSettings, SubjectApproversMap, NlsColumnMode, SigningDateMode, PrepDateMode } from '@/types';
 import { Switch } from '@/components/ui/switch';
 
 const SUBJECTS: SubjectType[] = [
@@ -140,7 +140,40 @@ export function LessonPlanProcessor() {
   const [lessonCount, setLessonCount] = useState('3');
   const [createScheduleTable, setCreateScheduleTable] = useState(true);
   const [weekOffset, setWeekOffset] = useState('0');
-  const [classOffsets, setClassOffsets] = useState<Record<string, number>>({});
+  const [enableDelayedClasses, setEnableDelayedClasses] = useState<boolean>(() => {
+    return localStorage.getItem('lesson-plan-enable-delayed-classes') === 'true';
+  });
+  const [classDelays, setClassDelays] = useState<ClassDelayMap>(() => {
+    try {
+      const saved = localStorage.getItem('lesson-plan-class-delays');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {}
+    return {};
+  });
+  const [showDelayNoteInTable, setShowDelayNoteInTable] = useState<boolean>(() => {
+    const saved = localStorage.getItem('lesson-plan-show-delay-note');
+    return saved === null ? true : saved === 'true';
+  });
+  const [makeupPeriodInput, setMakeupPeriodInput] = useState<Record<string, string>>({});
+  const [classOffsets, setClassOffsets] = useState<Record<string, number>>(() => {
+    if (localStorage.getItem('lesson-plan-enable-delayed-classes') !== 'true') return {};
+    try {
+      const saved = localStorage.getItem('lesson-plan-class-delays');
+      if (saved) {
+        const parsed: ClassDelayMap = JSON.parse(saved);
+        const seed: Record<string, number> = {};
+        Object.entries(parsed).forEach(([cls, cfg]) => {
+          if (cfg && cfg.delayPeriods > 0) seed[cls] = 1 + cfg.delayPeriods;
+        });
+        return seed;
+      }
+    } catch {}
+    return {};
+  });
+  const effectiveClassDelays = enableDelayedClasses ? classDelays : undefined;
   const [isProcessing, setIsProcessing] = useState(false);
   const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
   const [hfSettings, setHfSettings] = useState<HeaderFooterSettings | null>(null);
@@ -183,6 +216,178 @@ export function LessonPlanProcessor() {
       localStorage.setItem('lesson-plan-excluded-dates', JSON.stringify(next));
       return next;
     });
+  };
+
+  const persistClassDelays = (nextDelays: ClassDelayMap) => {
+    setClassDelays(nextDelays);
+    localStorage.setItem('lesson-plan-class-delays', JSON.stringify(nextDelays));
+  };
+
+  const toggleDelayedClassesMode = (enabled: boolean) => {
+    setEnableDelayedClasses(enabled);
+    localStorage.setItem('lesson-plan-enable-delayed-classes', String(enabled));
+
+    setClassOffsets(prev => {
+      const next = { ...prev };
+      (Object.entries(classDelays) as [string, ClassDelayConfig][]).forEach(([cls, cfg]) => {
+        if ((cfg?.delayPeriods || 0) > 0) {
+          next[cls] = enabled ? 1 + cfg.delayPeriods : 1;
+        }
+      });
+      return next;
+    });
+
+    if (files.length > 0) {
+      setFiles(prev => {
+        if (prev.length === 0) return prev;
+        const next = [...prev];
+        const nextOffsets0 = { ...next[0].classOffsets };
+        (Object.entries(classDelays) as [string, ClassDelayConfig][]).forEach(([cls, cfg]) => {
+          if ((cfg?.delayPeriods || 0) > 0) {
+            nextOffsets0[cls] = enabled ? 1 + cfg.delayPeriods : 1;
+          }
+        });
+        next[0] = { ...next[0], classOffsets: nextOffsets0 };
+        if (next.length > 1) {
+          return rechainFileList(
+            next,
+            0,
+            teachingWeekStart,
+            schedule,
+            selectedSubject,
+            selectedClasses,
+            excludedDates,
+            enabled ? classDelays : undefined
+          );
+        }
+        return next;
+      });
+    }
+  };
+
+  const setClassDelayPeriods = (className: string, rawDelay: number) => {
+    const delayPeriods = Math.max(0, Math.min(20, rawDelay));
+    const cur: ClassDelayConfig = classDelays[className] || { delayPeriods: 0 };
+    const nextDelays: ClassDelayMap = {
+      ...classDelays,
+      [className]: { ...cur, delayPeriods },
+    };
+    persistClassDelays(nextDelays);
+
+    const newOffset = 1 + delayPeriods;
+    setClassOffsets(prev => ({ ...prev, [className]: newOffset }));
+
+    if (files.length > 0) {
+      setFiles(prev => {
+        const next = [...prev];
+        next[0] = {
+          ...next[0],
+          classOffsets: { ...next[0].classOffsets, [className]: newOffset },
+        };
+        if (next.length > 1) {
+          return rechainFileList(
+            next,
+            0,
+            teachingWeekStart,
+            schedule,
+            selectedSubject,
+            selectedClasses,
+            excludedDates,
+            enableDelayedClasses ? nextDelays : undefined
+          );
+        }
+        return next;
+      });
+    }
+  };
+
+  const toggleClassExcludedDate = (className: string, date: Date) => {
+    const iso = toIsoDate(date);
+    const cur: ClassDelayConfig = classDelays[className] || { delayPeriods: 0 };
+    const prevList = cur.excludedDates || [];
+    const nextList = prevList.includes(iso)
+      ? prevList.filter(d => d !== iso)
+      : [...prevList, iso].sort();
+    const nextDelays: ClassDelayMap = {
+      ...classDelays,
+      [className]: { ...cur, excludedDates: nextList },
+    };
+    persistClassDelays(nextDelays);
+  };
+
+  const removeClassExcludedDate = (className: string, iso: string) => {
+    const cur: ClassDelayConfig = classDelays[className] || { delayPeriods: 0 };
+    const nextDelays: ClassDelayMap = {
+      ...classDelays,
+      [className]: {
+        ...cur,
+        excludedDates: (cur.excludedDates || []).filter(d => d !== iso),
+      },
+    };
+    persistClassDelays(nextDelays);
+  };
+
+  const addClassMakeupSession = (className: string, date: Date, period?: string) => {
+    const isoDate = toIsoDate(date);
+    const cur: ClassDelayConfig = classDelays[className] || { delayPeriods: 0 };
+    const cleanPeriod = period?.trim() || 'Bù';
+    const nextMakeups = [...(cur.makeupSessions || []), { isoDate, period: cleanPeriod }].sort((a, b) =>
+      a.isoDate.localeCompare(b.isoDate)
+    );
+    const nextDelays: ClassDelayMap = {
+      ...classDelays,
+      [className]: { ...cur, makeupSessions: nextMakeups },
+    };
+    persistClassDelays(nextDelays);
+    toast.success(`Đã thêm buổi dạy bù lớp ${className}: ${format(date, 'dd/MM/yyyy')}`);
+  };
+
+  const removeClassMakeupSession = (className: string, idx: number) => {
+    const cur: ClassDelayConfig = classDelays[className] || { delayPeriods: 0 };
+    const nextDelays: ClassDelayMap = {
+      ...classDelays,
+      [className]: {
+        ...cur,
+        makeupSessions: (cur.makeupSessions || []).filter((_, i) => i !== idx),
+      },
+    };
+    persistClassDelays(nextDelays);
+  };
+
+  const resetAllClassDelays = () => {
+    persistClassDelays({});
+    const resetOffsets: Record<string, number> = {};
+    selectedClasses.forEach(cls => {
+      resetOffsets[cls] = 1;
+    });
+    setClassOffsets(resetOffsets);
+    if (files.length > 0) {
+      setFiles(prev => {
+        const next = [...prev];
+        const nextOffsets0 = { ...next[0].classOffsets };
+        Object.keys(nextOffsets0).forEach(cls => {
+          nextOffsets0[cls] = 1;
+        });
+        selectedClasses.forEach(cls => {
+          nextOffsets0[cls] = 1;
+        });
+        next[0] = { ...next[0], classOffsets: nextOffsets0 };
+        if (next.length > 1) {
+          return rechainFileList(
+            next,
+            0,
+            teachingWeekStart,
+            schedule,
+            selectedSubject,
+            selectedClasses,
+            excludedDates,
+            undefined
+          );
+        }
+        return next;
+      });
+    }
+    toast.info('Đã đặt lại toàn bộ lớp về đúng tiến độ');
   };
   
   const updateReflection = (key: string, value: any) => {
@@ -339,7 +544,8 @@ export function LessonPlanProcessor() {
         schedule,
         selectedSubject,
         selectedClasses,
-        excludedDates
+        excludedDates,
+        effectiveClassDelays
       );
       const changed = rechained.some((item, idx) => {
         const old = prev[idx];
@@ -352,7 +558,7 @@ export function LessonPlanProcessor() {
       });
       return changed ? rechained : prev;
     });
-  }, [selectedSubject, selectedClasses, excludedDates, teachingWeekStart, schedule]);
+  }, [selectedSubject, selectedClasses, excludedDates, effectiveClassDelays, teachingWeekStart, schedule]);
 
   const customSigningDateObj = useMemo(() => {
     if (!reflectionSettings.customSigningDate) return undefined;
@@ -403,9 +609,10 @@ export function LessonPlanProcessor() {
         selectedClasses,
         classOffsets: f.classOffsets,
         excludedDates,
+        classDelays: effectiveClassDelays,
       });
     });
-  }, [files, teachingWeekStart, schedule, selectedSubject, selectedClasses, excludedDates]);
+  }, [files, teachingWeekStart, schedule, selectedSubject, selectedClasses, excludedDates, effectiveClassDelays]);
 
   const timingByFile = useMemo(() => {
     const file0Offset = files.length > 0 ? parseWeekOffset(files[0].weekOffset, 0) : 0;
@@ -459,6 +666,7 @@ export function LessonPlanProcessor() {
       selectedClasses,
       classOffsets,
       excludedDates,
+      classDelays: effectiveClassDelays,
     });
     return resolveFileTiming({
       file: {
@@ -483,7 +691,7 @@ export function LessonPlanProcessor() {
 
   const previewSigningDate = useMemo(() => {
     return getFileSigningDate(activeFile, activeFileIndex);
-  }, [timingByFile, activeFile, activeFileIndex, teachingWeekStart, prepDate, prepDateMode, activeSigningMode, reflectionSettings.customSigningDate, reflectionSettings.year, selectedSubject, schedule, selectedClasses, weekNumber, periodNumber, lessonCount, weekOffset, classOffsets, excludedDates]);
+  }, [timingByFile, activeFile, activeFileIndex, teachingWeekStart, prepDate, prepDateMode, activeSigningMode, reflectionSettings.customSigningDate, reflectionSettings.year, selectedSubject, schedule, selectedClasses, weekNumber, periodNumber, lessonCount, weekOffset, classOffsets, excludedDates, effectiveClassDelays]);
 
   const calculatedDates = useMemo(() => {
     if (!prepDate || !selectedSubject || schedule.length === 0) return [];
@@ -501,6 +709,7 @@ export function LessonPlanProcessor() {
             selectedClasses,
             classOffsets,
             excludedDates,
+            classDelays: effectiveClassDelays,
           });
 
     return selectedClasses.map(className => {
@@ -511,9 +720,11 @@ export function LessonPlanProcessor() {
         sessions: cls ? cls.sessions : [],
         remainingInLastWeek: cls ? cls.remainingInLastWeek : 0,
         lastWeekNumber: cls ? cls.lastWeekNumber : 0,
+        delayedPeriods: cls ? cls.delayedPeriods : 0,
+        makeupCount: cls ? cls.makeupCount : 0,
       };
     });
-  }, [files.length, activeFileIndex, computedByFile, prepDate, teachingWeekStart, selectedSubject, schedule, selectedClasses, weekNumber, periodNumber, lessonCount, classOffsets, excludedDates]);
+  }, [files.length, activeFileIndex, computedByFile, prepDate, teachingWeekStart, selectedSubject, schedule, selectedClasses, weekNumber, periodNumber, lessonCount, classOffsets, excludedDates, effectiveClassDelays]);
 
   const handleFilesSelected = (selectedFiles: FileList | File[]) => {
     const docxFiles = Array.from(selectedFiles).filter(f => f.name.toLowerCase().endsWith('.docx'));
@@ -530,6 +741,14 @@ export function LessonPlanProcessor() {
       sorted.forEach(f => {
         const detected = parseLessonMetaFromFilename(f.name);
         if (currentItems.length === 0) {
+          const initialOffsets: Record<string, number> = { ...classOffsets };
+          if (effectiveClassDelays) {
+            (Object.entries(effectiveClassDelays) as [string, ClassDelayConfig][]).forEach(([cls, cfg]) => {
+              if ((cfg?.delayPeriods || 0) > 0 && initialOffsets[cls] === undefined) {
+                initialOffsets[cls] = 1 + cfg.delayPeriods;
+              }
+            });
+          }
           currentItems.push({
             id: Math.random().toString(36).substring(2, 9),
             file: f,
@@ -537,7 +756,7 @@ export function LessonPlanProcessor() {
             periodNumber: periodNumber || detected.periodNumber || '',
             lessonCount: detected.lessonCount || lessonCount || '3',
             weekOffset: weekOffset || '0',
-            classOffsets: { ...classOffsets },
+            classOffsets: initialOffsets,
           });
         } else {
           const lastItem = currentItems[currentItems.length - 1];
@@ -547,7 +766,8 @@ export function LessonPlanProcessor() {
             schedule,
             selectedSubject,
             selectedClasses,
-            excludedDates
+            excludedDates,
+            effectiveClassDelays
           );
           currentItems.push({
             id: Math.random().toString(36).substring(2, 9),
@@ -584,7 +804,8 @@ export function LessonPlanProcessor() {
           schedule,
           selectedSubject,
           selectedClasses,
-          excludedDates
+          excludedDates,
+          effectiveClassDelays
         );
       }
 
@@ -602,7 +823,8 @@ export function LessonPlanProcessor() {
         schedule,
         selectedSubject,
         selectedClasses,
-        excludedDates
+        excludedDates,
+        effectiveClassDelays
       )
     );
     toast.success(`Đã tự động tính lại nối tiếp từ File ${targetIndex}`);
@@ -638,7 +860,8 @@ export function LessonPlanProcessor() {
         schedule,
         selectedSubject,
         selectedClasses,
-        excludedDates
+        excludedDates,
+        effectiveClassDelays
       );
     });
     setActiveFileIndex(targetIdx);
@@ -657,7 +880,8 @@ export function LessonPlanProcessor() {
         schedule,
         selectedSubject,
         selectedClasses,
-        excludedDates
+        excludedDates,
+        effectiveClassDelays
       );
     });
     if (activeFileIndex >= index) {
@@ -679,10 +903,21 @@ export function LessonPlanProcessor() {
       schedule,
       subject: selectedSubject,
       excludedDates,
+      classDelays: effectiveClassDelays,
     });
   };
 
   const handleOffsetChange = (className: string, offset: number) => {
+    const safeIdx = activeFileIndex < files.length ? activeFileIndex : 0;
+    if (enableDelayedClasses && (files.length === 0 || safeIdx === 0)) {
+      const delayPeriods = Math.max(0, offset - 1);
+      const cur = classDelays[className] || { delayPeriods: 0 };
+      persistClassDelays({
+        ...classDelays,
+        [className]: { ...cur, delayPeriods },
+      });
+    }
+
     if (files.length > 0) {
       setFiles(prev => {
         const next = [...prev];
@@ -702,7 +937,8 @@ export function LessonPlanProcessor() {
             schedule,
             selectedSubject,
             selectedClasses,
-            excludedDates
+            excludedDates,
+            effectiveClassDelays
           );
         }
         return next;
@@ -803,6 +1039,7 @@ export function LessonPlanProcessor() {
           selectedClasses,
           classOffsets: item.classOffsets,
           excludedDates,
+          classDelays: effectiveClassDelays,
         })
       );
 
@@ -852,6 +1089,8 @@ export function LessonPlanProcessor() {
           schedule: filteredSchedule,
           selectedClasses: selectedClasses,
           excludedDates: excludedDates,
+          classDelays: effectiveClassDelays,
+          showDelayNoteInTable: enableDelayedClasses && showDelayNoteInTable,
           subject: selectedSubject,
           lessonCount: parseInt(item.lessonCount, 10) || 1,
           createScheduleTable: createScheduleTable,
@@ -1236,7 +1475,20 @@ export function LessonPlanProcessor() {
 
               {classes.length > 0 && (
                 <div className="space-y-3 p-4 border rounded-xl bg-slate-50/70">
-                  <Label className="text-xs font-bold text-slate-800">Chọn lớp áp dụng giáo án này:</Label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-xs font-bold text-slate-800">Chọn lớp áp dụng giáo án này:</Label>
+                    <div className="flex items-center gap-2 bg-white px-2.5 py-1 rounded-full border border-slate-200 shadow-2xs">
+                      <Clock className="w-3.5 h-3.5 text-amber-600" />
+                      <Label htmlFor="toggle-delayed-classes" className="text-[11px] font-semibold text-slate-700 cursor-pointer">
+                        Xử lý lớp chậm tiết
+                      </Label>
+                      <Switch
+                        id="toggle-delayed-classes"
+                        checked={enableDelayedClasses}
+                        onCheckedChange={toggleDelayedClassesMode}
+                      />
+                    </div>
+                  </div>
                   <div className="flex flex-wrap gap-4">
                     {classes.map(className => (
                       <div key={className} className="flex items-center space-x-2">
@@ -1265,6 +1517,215 @@ export function LessonPlanProcessor() {
                       </div>
                     ))}
                   </div>
+
+                  {enableDelayedClasses && selectedClasses.length > 0 && (
+                    <div className="mt-2 p-3 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2.5 animate-in fade-in slide-in-from-top-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 pb-2">
+                        <div>
+                          <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5 text-amber-700" />
+                            Cấu hình từng lớp chậm tiết / nghỉ riêng / dạy bù
+                          </div>
+                          <p className="text-[10px] text-amber-800/90">
+                            Thiết lập số tiết chậm sẵn hoặc thêm ngày nghỉ riêng &amp; buổi dạy bù để tự tính nối tiếp chính xác.
+                          </p>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={resetAllClassDelays}
+                          className="h-7 px-2 text-[11px] text-amber-900 hover:bg-amber-200/60 gap-1"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Đặt lại tiến độ
+                        </Button>
+                      </div>
+
+                      <div className="space-y-2">
+                        {selectedClasses.map(cls => {
+                          const cfg: ClassDelayConfig = classDelays[cls] || { delayPeriods: 0 };
+                          const delayNum = cfg.delayPeriods || 0;
+                          const classExcluded = cfg.excludedDates || [];
+                          const classMakeups = cfg.makeupSessions || [];
+
+                          return (
+                            <div
+                              key={cls}
+                              className="p-2.5 rounded-lg bg-white border border-amber-200/80 space-y-2 shadow-2xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-xs text-slate-900 px-2 py-0.5 rounded bg-slate-100">
+                                    {cls}
+                                  </span>
+                                  {delayNum > 0 ? (
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                                      Chậm {delayNum} tiết
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                      Đúng tiến độ
+                                    </span>
+                                  )}
+                                  {classMakeups.length > 0 && (
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                                      +{classMakeups.length} buổi bù
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {/* Stepper số tiết chậm */}
+                                  <div className="flex items-center border border-slate-200 rounded-md bg-slate-50 h-7">
+                                    <span className="text-[10px] text-slate-600 px-1.5 font-medium">Chậm:</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setClassDelayPeriods(cls, delayNum - 1)}
+                                      disabled={delayNum <= 0}
+                                      className="px-2 h-full text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-40"
+                                      title="Giảm 1 tiết chậm"
+                                    >
+                                      -
+                                    </button>
+                                    <span className="px-2 text-xs font-bold text-amber-800 min-w-[24px] text-center">
+                                      {delayNum}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setClassDelayPeriods(cls, delayNum + 1)}
+                                      disabled={delayNum >= 20}
+                                      className="px-2 h-full text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-40"
+                                      title="Tăng 1 tiết chậm"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+
+                                  {/* Nút thêm ngày nghỉ riêng của lớp */}
+                                  <Popover>
+                                    <PopoverTrigger
+                                      className={cn(
+                                        buttonVariants({ variant: 'outline', size: 'sm' }),
+                                        'h-7 px-2 text-[10px] border-dashed border-amber-400 text-amber-900 bg-amber-50/60 hover:bg-amber-100'
+                                      )}
+                                    >
+                                      <CalendarOff className="w-3 h-3 mr-1" /> + Nghỉ riêng
+                                    </PopoverTrigger>
+                                    <PopoverContent className="w-auto p-0" align="end">
+                                      <Calendar
+                                        mode="single"
+                                        selected={undefined}
+                                        onSelect={(date) => date && toggleClassExcludedDate(cls, date)}
+                                        initialFocus
+                                        locale={vi}
+                                      />
+                                    </PopoverContent>
+                                  </Popover>
+
+                                  {/* Nút thêm buổi dạy bù */}
+                                  <Popover>
+                                    <PopoverTrigger
+                                      className={cn(
+                                        buttonVariants({ variant: 'outline', size: 'sm' }),
+                                        'h-7 px-2 text-[10px] border-dashed border-blue-400 text-blue-800 bg-blue-50/60 hover:bg-blue-100'
+                                      )}
+                                    >
+                                      <Plus className="w-3 h-3 mr-1" /> Dạy bù
+                                    </PopoverTrigger>
+                                    <PopoverContent className="w-auto p-2.5 space-y-2" align="end">
+                                      <div className="space-y-1">
+                                        <Label className="text-[11px] font-semibold text-slate-700">
+                                          Tiết TKB buổi dạy bù ({cls}):
+                                        </Label>
+                                        <Input
+                                          value={makeupPeriodInput[cls] ?? ''}
+                                          onChange={(e) =>
+                                            setMakeupPeriodInput(prev => ({ ...prev, [cls]: e.target.value }))
+                                          }
+                                          placeholder="VD: Tiết 4 hoặc 4(c)"
+                                          className="h-7 text-xs"
+                                        />
+                                      </div>
+                                      <Calendar
+                                        mode="single"
+                                        selected={undefined}
+                                        onSelect={(date) =>
+                                          date && addClassMakeupSession(cls, date, makeupPeriodInput[cls])
+                                        }
+                                        initialFocus
+                                        locale={vi}
+                                      />
+                                    </PopoverContent>
+                                  </Popover>
+                                </div>
+                              </div>
+
+                              {(classExcluded.length > 0 || classMakeups.length > 0) && (
+                                <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100">
+                                  {classExcluded.map(iso => {
+                                    const d = parseIsoDate(iso);
+                                    return (
+                                      <span
+                                        key={`ex-${iso}`}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-medium"
+                                      >
+                                        Nghỉ: {d ? format(d, 'dd/MM') : iso}
+                                        <button
+                                          type="button"
+                                          onClick={() => removeClassExcludedDate(cls, iso)}
+                                          className="hover:text-red-600"
+                                          title="Xóa ngày nghỉ lớp này"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </span>
+                                    );
+                                  })}
+                                  {classMakeups.map((mk, mIdx) => {
+                                    const d = parseIsoDate(mk.isoDate);
+                                    return (
+                                      <span
+                                        key={`mk-${mk.isoDate}-${mIdx}`}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 text-blue-900 border border-blue-300 text-[10px] font-medium"
+                                      >
+                                        Bù: {d ? format(d, 'dd/MM') : mk.isoDate}
+                                        {mk.period ? ` (${mk.period})` : ''}
+                                        <button
+                                          type="button"
+                                          onClick={() => removeClassMakeupSession(cls, mIdx)}
+                                          className="hover:text-red-600"
+                                          title="Xóa buổi dạy bù này"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1">
+                        <label className="inline-flex items-center gap-2 text-[11px] text-amber-950 font-medium cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={showDelayNoteInTable}
+                            onChange={(e) => {
+                              setShowDelayNoteInTable(e.target.checked);
+                              localStorage.setItem('lesson-plan-show-delay-note', String(e.target.checked));
+                            }}
+                            className="w-3.5 h-3.5 rounded border-amber-400 text-amber-700"
+                          />
+                          <span>Ghi chú &quot;(Chậm X tiết)&quot; &amp; &quot;(Dạy bù)&quot; vào cột Ghi chú của bảng lịch dạy</span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
                   <p className="text-[10px] text-slate-400 italic">
                     * Chỉ những lớp được tích chọn mới xuất hiện trong bảng lịch dạy của giáo án này.
                   </p>
@@ -1808,11 +2269,23 @@ export function LessonPlanProcessor() {
                                 </TableCell>
                                 <TableCell className="py-1.5 text-[10px] font-bold">{cls.className}</TableCell>
                                 <TableCell className="py-1.5 text-[10px]">{s.dayLabel}</TableCell>
-                                <TableCell className="py-1.5 text-[10px] text-primary font-medium">{s.dateStr}</TableCell>
+                                <TableCell className="py-1.5 text-[10px] text-primary font-medium">
+                                  {s.dateStr}
+                                  {s.isMakeup && (
+                                    <span className="ml-1 px-1 py-0.2 rounded bg-blue-100 text-blue-800 text-[9px] font-semibold">
+                                      Bù
+                                    </span>
+                                  )}
+                                </TableCell>
                                 <TableCell className="py-1.5 text-[10px] text-center font-semibold">{s.ppctNum}</TableCell>
                                 <TableCell className="py-1.5 text-[10px] text-center">{s.tkbLabel || '-'}</TableCell>
                                 <TableCell className="py-1.5 text-[10px] text-center font-bold text-red-600">
                                   Tuần {s.weekNum}
+                                  {sIdx === 0 && cls.delayedPeriods > 0 && (
+                                    <span className="block text-[9px] font-medium text-amber-700">
+                                      Chậm {cls.delayedPeriods}t
+                                    </span>
+                                  )}
                                 </TableCell>
                               </TableRow>
                             ))
@@ -1857,7 +2330,7 @@ export function LessonPlanProcessor() {
                               >
                                 {getClassSessions(d.className).map((s) => (
                                   <option key={s.index} value={s.index}>
-                                    T.{s.weekNum} - {s.dayLabel} ({s.shortDate}) {s.period ? `(${s.period})` : `(Tiết ${s.index})`}
+                                    T.{s.weekNum} - {s.dayLabel} ({s.shortDate}) {s.period ? `(${s.period})` : `(Tiết ${s.index})`}{s.isMakeup ? ' [Dạy bù]' : ''}
                                   </option>
                                 ))}
                               </select>
@@ -1865,9 +2338,21 @@ export function LessonPlanProcessor() {
                             <TableCell className="py-2 text-[10px] text-primary font-medium">
                               <div>{d.date}</div>
                               {d.sessions.length > 0 && (
-                                <div className="text-[9px] text-slate-500 font-normal">
-                                  PPCT: {d.sessions.map(s => s.ppctNum).join(', ')}
-                                  {d.remainingInLastWeek > 0 ? ` · T.${d.lastWeekNumber} dư ${d.remainingInLastWeek}t` : ''}
+                                <div className="text-[9px] text-slate-500 font-normal flex flex-wrap items-center gap-1">
+                                  <span>
+                                    PPCT: {d.sessions.map(s => s.ppctNum).join(', ')}
+                                    {d.remainingInLastWeek > 0 ? ` · T.${d.lastWeekNumber} dư ${d.remainingInLastWeek}t` : ''}
+                                  </span>
+                                  {d.delayedPeriods > 0 && (
+                                    <span className="px-1 rounded bg-amber-100 text-amber-800 font-semibold">
+                                      Chậm {d.delayedPeriods}t
+                                    </span>
+                                  )}
+                                  {d.makeupCount > 0 && (
+                                    <span className="px-1 rounded bg-blue-100 text-blue-800 font-semibold">
+                                      +{d.makeupCount} bù
+                                    </span>
+                                  )}
                                 </div>
                               )}
                             </TableCell>
@@ -1898,9 +2383,10 @@ export function LessonPlanProcessor() {
               </CardTitle>
             </CardHeader>
             <CardContent className="text-[11px] text-amber-700 space-y-1.5 leading-relaxed">
-              <p>• <strong>Ngày dạy</strong> tự đặt vào <strong>Tuần kế tiếp</strong> của tuần soạn; <strong>Ký duyệt</strong> tự tính vào <strong>Thứ 7</strong>.</p>
+              <p>• <strong>Đầu giáo án</strong> chỉ ghi <strong>Tuần</strong> (không ghi Ngày soạn); <strong>Ký duyệt</strong> tự tính vào <strong>Thứ 7</strong>.</p>
               <p>• Khi tải nhiều giáo án (VD 3 tiết + 2 tiết cho môn 2 tiết/tuần), phần mềm tự nối tiếp vào <strong>tiết dư giữa tuần</strong> và <strong>gộp thành 1 file Word</strong>.</p>
               <p>• File gộp chỉ giữ <strong>1 phần ký duyệt ở cuối</strong>, ngày ký tự động lấy theo <strong>Giáo án số 1</strong>.</p>
+              <p>• Bật <strong>Xử lý lớp chậm tiết</strong> để lùi tiết, đánh dấu nghỉ riêng từng lớp hoặc thêm buổi dạy bù đuổi kịp tiến độ.</p>
               <p>• Có thể thêm <strong>Ngày nghỉ lễ</strong> ở Phần 1 để tự động trượt tiết sang buổi học kế tiếp mà không lệch PPCT.</p>
             </CardContent>
           </Card>

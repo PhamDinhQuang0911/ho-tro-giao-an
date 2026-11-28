@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { format, addDays, startOfWeek } from 'date-fns';
 import {
+  ClassDelayMap,
   GeneratedNLSContent,
   NLSProcessingOptions,
   ReflectionSettings,
@@ -46,6 +47,8 @@ export interface ProcessingOptions {
   selectedClasses?: string[];
   weekStartDate?: Date;
   excludedDates?: string[];
+  classDelays?: ClassDelayMap;
+  showDelayNoteInTable?: boolean;
 }
 
 interface NlsOptions extends NLSProcessingOptions {
@@ -65,8 +68,7 @@ function escapeXmlText(text: string): string {
  * Generates the XML for the lesson plan header banner and teaching schedule.
  */
 function generateHeaderXml(options: ProcessingOptions, style: { font?: string, size?: string }) {
-  const { weekNumber, periodNumber, prepDate, schedule, subject, lessonCount, classOffsets, weekOffset, selectedClasses, weekStartDate, excludedDates } = options;
-  const formattedPrepDate = format(prepDate, 'dd/MM/yyyy');
+  const { weekNumber, periodNumber, prepDate, schedule, subject, lessonCount, classOffsets, weekOffset, selectedClasses, weekStartDate, excludedDates, classDelays } = options;
 
   const fontXml = style.font ? `<w:rFonts w:ascii="${style.font}" w:hAnsi="${style.font}" w:cs="${style.font}"/>` : '';
   const sizeXml = style.size ? `<w:sz w:val="${style.size}"/><w:szCs w:val="${style.size}"/>` : '<w:sz w:val="28"/><w:szCs w:val="28"/>';
@@ -86,27 +88,20 @@ function generateHeaderXml(options: ProcessingOptions, style: { font?: string, s
     selectedClasses,
     classOffsets,
     excludedDates,
+    classDelays,
   });
 
   const weekDisplay = computed.weekRangeLabel || weekNumber || '';
 
-  // Header Banner showing Tuần and Ngày soạn clearly
+  // Header Banner at top of each lesson plan: only Tuần (no Ngày soạn per teacher workflow)
   const headerBannerXml = `
     <w:p>
       <w:pPr>
-        <w:tabs>
-          <w:tab w:val="right" w:leader="none" w:pos="9360"/>
-        </w:tabs>
         <w:spacing w:after="80"/>
       </w:pPr>
       <w:r>
         <w:rPr><w:b/>${fontXml}${sizeXml}</w:rPr>
         <w:t>Tuần: ${escapeXmlText(weekDisplay)}</w:t>
-      </w:r>
-      <w:r>
-        <w:tab/>
-        <w:rPr><w:b/>${fontXml}${sizeXml}</w:rPr>
-        <w:t>Ngày soạn: ${formattedPrepDate}</w:t>
       </w:r>
     </w:p>
   `;
@@ -855,7 +850,7 @@ function generateScheduleTableXml(
   style: { font?: string; size?: string },
   precomputed?: ComputedFileSchedule
 ) {
-  const { schedule, prepDate, classOffsets, weekOffset = 0, weekNumber, lessonCount = 1, weekStartDate, selectedClasses, subject, excludedDates } = options;
+  const { schedule, prepDate, classOffsets, weekOffset = 0, weekNumber, lessonCount = 1, weekStartDate, selectedClasses, subject, excludedDates, classDelays, showDelayNoteInTable } = options;
 
   const fontXml = style.font ? `<w:rFonts w:ascii="${style.font}" w:hAnsi="${style.font}" w:cs="${style.font}"/>` : '';
   const sizeXml = style.size ? `<w:sz w:val="${style.size}"/><w:szCs w:val="${style.size}"/>` : '<w:sz w:val="24"/><w:szCs w:val="24"/>';
@@ -873,6 +868,16 @@ function generateScheduleTableXml(
       <w:pPr><w:jc w:val="center"/></w:pPr>
       <w:r>
         <w:rPr>${bold ? '<w:b/>' : ''}<w:color w:val="${color}"/>${fontXml}${sizeXml}</w:rPr>
+        <w:t>${escapeXmlText(text)}</w:t>
+      </w:r>
+    </w:p>
+  `;
+
+  const wSubNoteP = (text: string, color: string) => `
+    <w:p>
+      <w:pPr><w:jc w:val="center"/></w:pPr>
+      <w:r>
+        <w:rPr><w:i/><w:color w:val="${color}"/>${fontXml}<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
         <w:t>${escapeXmlText(text)}</w:t>
       </w:r>
     </w:p>
@@ -896,6 +901,7 @@ function generateScheduleTableXml(
     selectedClasses,
     classOffsets,
     excludedDates,
+    classDelays,
   });
 
   let rowsXml = '';
@@ -903,16 +909,30 @@ function generateScheduleTableXml(
   if (computed.hasSchedule && computed.classes.length > 0) {
     for (const cls of computed.classes) {
       const totalRows = cls.sessions.length;
+      const getNoteKey = (s: typeof cls.sessions[number]) =>
+        `w${s.weekNum}-${s.isMakeup ? 'makeup' : 'reg'}`;
+
       cls.sessions.forEach((session, index) => {
         const isFirstOfClass = index === 0;
         const classMerge: 'restart' | 'continue' | null =
           totalRows > 1 ? (isFirstOfClass ? 'restart' : 'continue') : null;
 
-        const isFirstOfWeek = index === 0 || cls.sessions[index - 1].weekNum !== session.weekNum;
-        const sameWeekCount = cls.sessions.filter(s => s.weekNum === session.weekNum).length;
+        const curKey = getNoteKey(session);
+        const prevSame = index > 0 && getNoteKey(cls.sessions[index - 1]) === curKey;
+        const nextSame = index + 1 < totalRows && getNoteKey(cls.sessions[index + 1]) === curKey;
         const weekMerge: 'restart' | 'continue' | null =
-          sameWeekCount > 1 ? (isFirstOfWeek ? 'restart' : 'continue') : null;
-        const tuanStr = isFirstOfWeek ? `Tuần ${session.weekNum}` : '';
+          prevSame ? 'continue' : (nextSame ? 'restart' : null);
+
+        let noteCellXml = '<w:p/>';
+        if (!prevSame) {
+          noteCellXml = wP(`Tuần ${session.weekNum}`, true, 'FF0000');
+          if (session.isMakeup) {
+            noteCellXml += wSubNoteP('(Dạy bù)', '0070C0');
+          }
+          if (isFirstOfClass && showDelayNoteInTable && cls.delayedPeriods > 0) {
+            noteCellXml += wSubNoteP(`(Chậm ${cls.delayedPeriods} tiết)`, 'B45309');
+          }
+        }
 
         rowsXml += `
           <w:tr>
@@ -921,7 +941,7 @@ function generateScheduleTableXml(
             <w:tc>${wTcPr(2000)} ${wP(session.dateStr)}</w:tc>
             <w:tc>${wTcPr(1500)} ${wP(String(session.ppctNum))}</w:tc>
             <w:tc>${wTcPr(1500)} ${wP(session.tkbLabel)}</w:tc>
-            <w:tc>${wTcPr(1500, weekMerge)} ${isFirstOfWeek ? wP(tuanStr, true, 'FF0000') : '<w:p/>'}</w:tc>
+            <w:tc>${wTcPr(1500, weekMerge)} ${noteCellXml}</w:tc>
           </w:tr>
         `;
       });

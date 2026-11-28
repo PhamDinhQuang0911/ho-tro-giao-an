@@ -29,6 +29,22 @@ export interface ScheduleItem {
   period?: string;
 }
 
+export interface ClassMakeupSession {
+  isoDate: string; // 'YYYY-MM-DD'
+  period?: string; // e.g. '4' or '4(c)'
+}
+
+export interface ClassDelayConfig {
+  /** Số tiết chậm sẵn trước File 1 (0 = đúng tiến độ, 1 = chậm 1 tiết...) */
+  delayPeriods: number;
+  /** Ngày nghỉ/mất tiết riêng của lớp này (ISO YYYY-MM-DD) */
+  excludedDates?: string[];
+  /** Các buổi dạy bù riêng cho lớp này để đuổi kịp tiến độ */
+  makeupSessions?: ClassMakeupSession[];
+}
+
+export type ClassDelayMap = Record<string, ClassDelayConfig>;
+
 export interface ReflectionSettings {
   enabled: boolean;
   title: string;
