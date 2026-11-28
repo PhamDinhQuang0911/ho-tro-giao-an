@@ -7,15 +7,14 @@ import {
   FileUp, FileDown, Calendar as CalendarIcon, Loader2, Info, CheckCircle2, 
   Sparkles, Key, Eye, EyeOff, Terminal, Layout, PenTool, Coffee, Youtube, 
   UserCheck, Columns2, Columns3, TableProperties,
-  Files, Plus, Trash2, ArrowUpDown, RefreshCw, Archive, Download, FileText,
+  Files, Plus, Trash2, ArrowUpDown, RefreshCw, Download, FileText,
   ChevronUp, ChevronDown, AlertTriangle, CalendarOff, X
 } from 'lucide-react';
-import JSZip from 'jszip';
 import { SignatureModal } from './SignatureModal';
 import { AppendixManager } from './AppendixManager';
 import { CoffeeModal } from './CoffeeModal';
 import { SubjectApproversModal } from './SubjectApproversModal';
-import { processWordFile, signWordDocument, ScheduleItem, ProcessingOptions, HeaderFooterSettings } from '@/lib/word-utils';
+import { processWordFile, processAndMergeWordFiles, signWordDocument, signAndMergeWordDocuments, ScheduleItem, ProcessingOptions, HeaderFooterSettings } from '@/lib/word-utils';
 import {
   computeFileSchedule,
   computeNextFileParams,
@@ -109,8 +108,7 @@ export function LessonPlanProcessor() {
   const [activeFileIndex, setActiveFileIndex] = useState<number>(0);
   const [processedResults, setProcessedResults] = useState<{
     files: { name: string; blob: Blob; url: string }[];
-    zipBlob?: Blob;
-    zipUrl?: string;
+    mergedCount?: number;
   } | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
@@ -765,10 +763,12 @@ export function LessonPlanProcessor() {
     }
 
     setIsProcessing(true);
-    setLogs([`🚀 Bắt đầu xử lý ${files.length} file giáo án...`]);
+    setLogs([
+      files.length > 1
+        ? `🚀 Bắt đầu xử lý & gộp ${files.length} giáo án thành 1 file Word (ký duyệt 1 lần ở cuối theo File 1)...`
+        : `🚀 Bắt đầu xử lý 1 file giáo án...`,
+    ]);
     setProcessedResults(null);
-
-    const generatedBlobs: { name: string; blob: Blob; url: string }[] = [];
 
     try {
       let filteredSchedule = schedule.filter(s => 
@@ -791,9 +791,9 @@ export function LessonPlanProcessor() {
         if (appendix3Text) appendixText += "--- PHỤ LỤC 3 ---\n" + appendix3Text + "\n\n";
       }
 
-      for (let i = 0; i < files.length; i++) {
-        const item = files[i];
-        const computed = computedByFile[i] || computeFileSchedule({
+      const computedList = files.map((item, i) =>
+        computedByFile[i] ||
+        computeFileSchedule({
           baseWeekStart: getFileWeekStartDate(item, i),
           baseWeekNumber: parseInt(item.weekNumber, 10) || 1,
           basePPCT: parseInt(item.periodNumber, 10) || 1,
@@ -803,26 +803,46 @@ export function LessonPlanProcessor() {
           selectedClasses,
           classOffsets: item.classOffsets,
           excludedDates,
-        });
-        const timing = timingByFile[i] || resolveFileTiming({
+        })
+      );
+
+      const timingList = files.map((item, i) =>
+        timingByFile[i] ||
+        resolveFileTiming({
           file: item,
           fileIndex: i,
           file0WeekOffset: parseWeekOffset(files[0]?.weekOffset, 0),
           globalPrepDate: prepDate,
           prepDateMode,
           baseTeachingWeekStart: teachingWeekStart,
-          computed,
+          computed: computedList[i],
           globalSigningMode: activeSigningMode,
           globalCustomSigningDate: reflectionSettings.customSigningDate,
           year: reflectionSettings.year || '2026',
-        });
+        })
+      );
+
+      const file0Timing = timingList[0];
+      const file0Reflection: ProcessingOptions['reflection'] = enableReflection
+        ? {
+            ...reflectionSettings,
+            enabled: true,
+            signingDateMode: file0Timing.effectiveSigningMode,
+            customSigningDate: getResolvedCustomSigningDate(files[0], 0),
+            signatureImage: reflectionSettings?.insertSignature && savedSignatureUrl ? savedSignatureUrl : undefined,
+            signatureSpace: reflectionSettings.signatureSpace || 'spacious',
+          }
+        : undefined;
+
+      const mergeInputs: Array<{ file: File; options: ProcessingOptions }> = files.map((item, i) => {
+        const computed = computedList[i];
+        const timing = timingList[i];
+        const itemWeekOffset = parseWeekOffset(item.weekOffset, i);
 
         setLogs(prev => [
           ...prev,
-          `📂 [${i + 1}/${files.length}] Đang xử lý: ${item.file.name} (Tuần ${computed.weekRangeLabel}, Tiết ${computed.periodRangeLabel})...`,
+          `📂 [${i + 1}/${files.length}] Chuẩn bị: ${item.file.name} (Tuần ${computed.weekRangeLabel}, Tiết ${computed.periodRangeLabel})...`,
         ]);
-
-        const itemWeekOffset = parseWeekOffset(item.weekOffset, i);
 
         const options: ProcessingOptions = {
           weekNumber: item.weekNumber,
@@ -838,15 +858,9 @@ export function LessonPlanProcessor() {
           weekOffset: itemWeekOffset,
           classOffsets: item.classOffsets,
           mergePeriods: mergePeriods,
-          headerFooter: hfSettings || undefined,
-          reflection: enableReflection ? {
-            ...reflectionSettings,
-            enabled: true,
-            signingDateMode: timing.effectiveSigningMode,
-            customSigningDate: getResolvedCustomSigningDate(item, i),
-            signatureImage: (reflectionSettings?.insertSignature && savedSignatureUrl) ? savedSignatureUrl : undefined,
-            signatureSpace: reflectionSettings.signatureSpace || 'spacious',
-          } : undefined,
+          headerFooter: i === 0 ? (hfSettings || undefined) : undefined,
+          // Khi gộp nhiều giáo án: chỉ truyền reflection của Giáo án số 1 để ký duy nhất 1 lần ở cuối file
+          reflection: i === 0 ? file0Reflection : undefined,
           nlsOptions: enableNLS ? {
             apiKey: nlsApiKey,
             subject: selectedSubject as SubjectType,
@@ -864,41 +878,67 @@ export function LessonPlanProcessor() {
           } : undefined
         };
 
-        const outputBlob = await processWordFile(item.file, options, (msg) => {
-          setLogs(prev => [...prev, `[File ${i + 1}] ${msg}`]);
-        });
-
-        const weekTag = computed.weekRangeFileLabel || item.weekNumber;
-        const periodTag = computed.periodRangeFileLabel || item.periodNumber;
-        const downloadName = `GiaoAn_Tuan${weekTag}_Tiet${periodTag}_${item.file.name}`;
-        const blobUrl = URL.createObjectURL(outputBlob);
-        generatedBlobs.push({ name: downloadName, blob: outputBlob, url: blobUrl });
-
-        downloadBlob(outputBlob, downloadName);
-        setLogs(prev => [...prev, `✓ [${i + 1}/${files.length}] Đã hoàn tất & tải xuống: ${downloadName}`]);
-
-        if (i < files.length - 1) {
-          await new Promise(r => setTimeout(r, 600));
-        }
-      }
-
-      let zipBlob: Blob | undefined;
-      let zipUrl: string | undefined;
-      if (generatedBlobs.length > 1) {
-        const zip = new JSZip();
-        generatedBlobs.forEach(g => zip.file(g.name, g.blob));
-        zipBlob = await zip.generateAsync({ type: 'blob' });
-        zipUrl = URL.createObjectURL(zipBlob);
-      }
-
-      setProcessedResults({
-        files: generatedBlobs,
-        zipBlob,
-        zipUrl
+        return { file: item.file, options };
       });
 
-      toast.success(`Đã xử lý và tải xuống thành công ${files.length} file giáo án!`);
-      setLogs(prev => [...prev, `✨ Hoàn tất xử lý ${files.length} file giáo án!`]);
+      if (files.length === 1) {
+        const computed = computedList[0];
+        const outputBlob = await processWordFile(mergeInputs[0].file, mergeInputs[0].options, (msg) => {
+          setLogs(prev => [...prev, `[File 1] ${msg}`]);
+        });
+        const weekTag = computed.weekRangeFileLabel || files[0].weekNumber;
+        const periodTag = computed.periodRangeFileLabel || files[0].periodNumber;
+        const downloadName = `GiaoAn_Tuan${weekTag}_Tiet${periodTag}_${files[0].file.name}`;
+        const blobUrl = URL.createObjectURL(outputBlob);
+
+        downloadBlob(outputBlob, downloadName);
+        setProcessedResults({
+          files: [{ name: downloadName, blob: outputBlob, url: blobUrl }],
+          mergedCount: 1,
+        });
+        toast.success('Đã xử lý và tải xuống thành công file giáo án!');
+        setLogs(prev => [...prev, `✓ Đã hoàn tất & tải xuống: ${downloadName}`]);
+      } else {
+        setLogs(prev => [
+          ...prev,
+          `📦 Đang gộp ${files.length} giáo án vào 1 file Word (giữ riêng từng lịch dạy, 1 chữ ký cuối theo Giáo án số 1: ${file0Timing.signingDateFormatted})...`,
+        ]);
+
+        const outputBlob = await processAndMergeWordFiles(mergeInputs, (msg) => {
+          setLogs(prev => [...prev, msg]);
+        });
+
+        const allWeeks = computedList
+          .flatMap(c => c.classes.flatMap(cls => cls.sessions.map(s => s.weekNum)))
+          .filter(n => Number.isFinite(n));
+        const firstWeek = allWeeks.length > 0
+          ? Math.min(...allWeeks)
+          : (parseInt(files[0].weekNumber, 10) || 1);
+        const lastWeek = allWeeks.length > 0
+          ? Math.max(...allWeeks)
+          : (parseInt(files[files.length - 1].weekNumber, 10) || firstWeek);
+
+        const allPeriods = computedList
+          .flatMap(c => c.classes.flatMap(cls => cls.sessions.map(s => s.ppctNum)))
+          .filter(n => Number.isFinite(n));
+        const totalLessonSum = files.reduce((acc, f) => acc + Math.max(1, parseInt(f.lessonCount, 10) || 1), 0);
+        const fallbackFirstP = parseInt(files[0].periodNumber, 10) || 1;
+        const firstPeriod = allPeriods.length > 0 ? Math.min(...allPeriods) : fallbackFirstP;
+        const lastPeriod = allPeriods.length > 0 ? Math.max(...allPeriods) : (fallbackFirstP + totalLessonSum - 1);
+
+        const weekRangeTag = firstWeek === lastWeek ? String(firstWeek) : `${firstWeek}-${lastWeek}`;
+        const periodRangeTag = firstPeriod === lastPeriod ? String(firstPeriod) : `${firstPeriod}-${lastPeriod}`;
+        const downloadName = `GiaoAn_Gop_Tuan${weekRangeTag}_Tiet${periodRangeTag}_${files.length}GiaoAn.docx`;
+        const blobUrl = URL.createObjectURL(outputBlob);
+
+        downloadBlob(outputBlob, downloadName);
+        setProcessedResults({
+          files: [{ name: downloadName, blob: outputBlob, url: blobUrl }],
+          mergedCount: files.length,
+        });
+        toast.success(`Đã gộp & xử lý thành công ${files.length} giáo án thành 1 file Word!`);
+        setLogs(prev => [...prev, `✨ Hoàn tất gộp ${files.length} giáo án → ${downloadName}`]);
+      }
     } catch (error) {
       console.error('Processing error:', error);
       const errorMsg = error instanceof Error ? error.message : 'Có lỗi xảy ra khi xử lý file';
@@ -922,74 +962,68 @@ export function LessonPlanProcessor() {
     }
 
     setIsProcessing(true);
-    setLogs([`🖋️ Bắt đầu ký ${files.length} file giáo án...`]);
+    setLogs([
+      files.length > 1
+        ? `🖋️ Bắt đầu gộp & ký ${files.length} giáo án thành 1 file Word (ngày ký theo File 1)...`
+        : `🖋️ Bắt đầu ký 1 file giáo án...`,
+    ]);
     setProcessedResults(null);
 
-    const generatedBlobs: { name: string; blob: Blob; url: string }[] = [];
-
     try {
-      for (let i = 0; i < files.length; i++) {
-        const item = files[i];
-        setLogs(prev => [...prev, `🖋️ [${i + 1}/${files.length}] Đang ký: ${item.file.name}...`]);
+      const item0 = files[0];
+      const computed0 = computedByFile[0];
+      const timing0 = timingByFile[0];
+      const file0PrepDate = timing0 ? timing0.filePrepDate : getFilePrepDate(item0, 0);
+      const file0WeekStart = timing0 ? timing0.baseWeekStart : getFileWeekStartDate(item0, 0);
+      const earliestTeachingDate0 = computed0?.earliestTeachingDate || file0WeekStart;
+      const mode0 = item0.signingDateMode || activeSigningMode;
 
-        const computed = computedByFile[i];
-        const timing = timingByFile[i];
-        const filePrepDate = timing ? timing.filePrepDate : getFilePrepDate(item, i);
-        const fileWeekStart = timing ? timing.baseWeekStart : getFileWeekStartDate(item, i);
-        const earliestTeachingDate = computed?.earliestTeachingDate || fileWeekStart;
-        const mode = item.signingDateMode || activeSigningMode;
+      const file0SignOptions = {
+        teacherName: reflectionSettings.teacherName || 'Phạm Đình Quang',
+        location: reflectionSettings.location || 'Đường Hào',
+        approverTitle: reflectionSettings.approverTitle || 'TỔ TRƯỞNG KÝ DUYỆT',
+        approverName: reflectionSettings.approverName || '',
+        signatureImage: savedSignatureUrl,
+        showReflection: reflectionSettings.showReflection ?? false,
+        reflectionLines: reflectionSettings.contentLines || 3,
+        showSigningDate: reflectionSettings.showSigningDate !== false,
+        autoSigningDate: mode0 === 'auto',
+        signingDateMode: mode0,
+        customSigningDate: getResolvedCustomSigningDate(item0, 0),
+        prepDate: file0PrepDate,
+        earliestTeachingDate: earliestTeachingDate0,
+        signatureSpace: reflectionSettings.signatureSpace || 'spacious',
+      };
 
-        const outputBlob = await signWordDocument(
-          item.file,
-          {
-            teacherName: reflectionSettings.teacherName || 'Phạm Đình Quang',
-            location: reflectionSettings.location || 'Đường Hào',
-            approverTitle: reflectionSettings.approverTitle || 'TỔ TRƯỞNG KÝ DUYỆT',
-            approverName: reflectionSettings.approverName || '',
-            signatureImage: savedSignatureUrl,
-            showReflection: reflectionSettings.showReflection ?? false,
-            reflectionLines: reflectionSettings.contentLines || 3,
-            showSigningDate: reflectionSettings.showSigningDate !== false,
-            autoSigningDate: mode === 'auto',
-            signingDateMode: mode,
-            customSigningDate: getResolvedCustomSigningDate(item, i),
-            prepDate: filePrepDate,
-            earliestTeachingDate: earliestTeachingDate,
-            signatureSpace: reflectionSettings.signatureSpace || 'spacious',
-          },
-          (msg) => setLogs(prev => [...prev, `[File ${i + 1}] ${msg}`])
-        );
+      const outputBlob =
+        files.length === 1
+          ? await signWordDocument(item0.file, file0SignOptions, (msg) =>
+              setLogs(prev => [...prev, `[File 1] ${msg}`])
+            )
+          : await signAndMergeWordDocuments(
+              files.map(f => f.file),
+              file0SignOptions,
+              (msg) => setLogs(prev => [...prev, msg])
+            );
 
-        const originalName = item.file.name.replace(/\.docx$/i, '');
-        const downloadName = `[DaKy]_${originalName}.docx`;
-        const blobUrl = URL.createObjectURL(outputBlob);
-        generatedBlobs.push({ name: downloadName, blob: outputBlob, url: blobUrl });
+      const downloadName =
+        files.length === 1
+          ? `[DaKy]_${item0.file.name.replace(/\.docx$/i, '')}.docx`
+          : `[DaKy_Gop]_${files.length}GiaoAn.docx`;
+      const blobUrl = URL.createObjectURL(outputBlob);
 
-        downloadBlob(outputBlob, downloadName);
-        setLogs(prev => [...prev, `✓ [${i + 1}/${files.length}] Đã ký & tải xuống: ${downloadName}`]);
-
-        if (i < files.length - 1) {
-          await new Promise(r => setTimeout(r, 600));
-        }
-      }
-
-      let zipBlob: Blob | undefined;
-      let zipUrl: string | undefined;
-      if (generatedBlobs.length > 1) {
-        const zip = new JSZip();
-        generatedBlobs.forEach(g => zip.file(g.name, g.blob));
-        zipBlob = await zip.generateAsync({ type: 'blob' });
-        zipUrl = URL.createObjectURL(zipBlob);
-      }
-
+      downloadBlob(outputBlob, downloadName);
       setProcessedResults({
-        files: generatedBlobs,
-        zipBlob,
-        zipUrl
+        files: [{ name: downloadName, blob: outputBlob, url: blobUrl }],
+        mergedCount: files.length,
       });
 
-      toast.success(`Đã ký và tải xuống thành công ${files.length} file giáo án!`);
-      setLogs(prev => [...prev, `✨ Hoàn tất ký ${files.length} file giáo án!`]);
+      const okMsg =
+        files.length === 1
+          ? 'Đã ký và tải xuống thành công file giáo án!'
+          : `Đã gộp & ký thành công ${files.length} giáo án thành 1 file Word (ký theo File 1)!`;
+      toast.success(okMsg);
+      setLogs(prev => [...prev, `✨ ${okMsg} → ${downloadName}`]);
     } catch (error) {
       console.error('Quick sign error:', error);
       const errorMsg = error instanceof Error ? error.message : 'Có lỗi xảy ra khi ký file';
@@ -1481,12 +1515,18 @@ export function LessonPlanProcessor() {
                                 : `Thứ 2 (${format(getFileWeekStartDate(f, idx), 'dd/MM')}) - Thứ 7 (${format(addDays(getFileWeekStartDate(f, idx), 5), 'dd/MM/yyyy')})`}
                             </span>
 
-                            <span className="text-blue-700 font-semibold flex items-center gap-1">
-                              🖋️ Ký:{' '}
-                              {timing?.signingDate
-                                ? `Thứ 7 (${format(timing.signingDate, 'dd/MM/yyyy')})`
-                                : 'Để trống'}
-                            </span>
+                            {files.length > 1 && idx > 0 ? (
+                              <span className="text-purple-700 font-semibold flex items-center gap-1">
+                                🔗 Gộp chung file (ký cuối theo File 1)
+                              </span>
+                            ) : (
+                              <span className="text-blue-700 font-semibold flex items-center gap-1">
+                                {files.length > 1 ? '🖋️ Ký cuối file gộp (theo File 1): ' : '🖋️ Ký: '}
+                                {timing?.signingDate
+                                  ? `Thứ 7 (${format(timing.signingDate, 'dd/MM/yyyy')})`
+                                  : 'Để trống'}
+                              </span>
+                            )}
 
                             <div className="flex items-center gap-1 text-slate-500">
                               <span>Ngày soạn:</span>
@@ -1627,7 +1667,7 @@ export function LessonPlanProcessor() {
                   <PenTool className="w-5 h-5 text-emerald-600" />
                 )}
                 <span>
-                  {files.length > 1 ? `🖋️ Ký cả ${files.length} giáo án` : '🖋️ Ký giáo án (Chỉ chèn chữ ký)'}
+                  {files.length > 1 ? `🖋️ Gộp & Ký ${files.length} giáo án (1 file)` : '🖋️ Ký giáo án (Chỉ chèn chữ ký)'}
                 </span>
               </Button>
 
@@ -1641,12 +1681,12 @@ export function LessonPlanProcessor() {
                 {isProcessing ? (
                   <>
                     <Loader2 className="w-5 h-5 animate-spin" />
-                    Đang xử lý {files.length} file...
+                    {files.length > 1 ? `Đang gộp & xử lý ${files.length} file...` : 'Đang xử lý 1 file...'}
                   </>
                 ) : (
                   <>
                     <FileDown className="w-5 h-5" />
-                    {files.length > 1 ? `Xử lý toàn diện (${files.length} file)` : 'Xử lý toàn diện & Tải xuống'}
+                    {files.length > 1 ? `Gộp & Xử lý (${files.length} file → 1 file)` : 'Xử lý toàn diện & Tải xuống'}
                   </>
                 )}
               </Button>
@@ -1661,23 +1701,15 @@ export function LessonPlanProcessor() {
                   <span className="text-xl">🎉</span>
                   <div>
                     <h4 className="text-sm font-bold text-emerald-950">
-                      Đã xử lý &amp; Tải xuống thành công {processedResults.files.length} file giáo án!
+                      {processedResults.mergedCount && processedResults.mergedCount > 1
+                        ? `Đã gộp & xử lý thành công ${processedResults.mergedCount} giáo án thành 1 file Word!`
+                        : `Đã xử lý & Tải xuống thành công ${processedResults.files.length} file giáo án!`}
                     </h4>
                     <p className="text-xs text-emerald-700">
                       Nếu trình duyệt chặn tải tự động, thầy/cô có thể bấm tải trực tiếp bên dưới:
                     </p>
                   </div>
                 </div>
-                {processedResults.zipUrl && (
-                  <a
-                    href={processedResults.zipUrl}
-                    download="GiaoAn_CacTuan.zip"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm shrink-0 self-start sm:self-center"
-                  >
-                    <Archive className="w-3.5 h-3.5" />
-                    Tải file nén .ZIP
-                  </a>
-                )}
               </div>
               <div className="flex flex-wrap gap-2 pt-1 border-t border-emerald-200">
                 {processedResults.files.map((res, i) => (
@@ -1688,7 +1720,9 @@ export function LessonPlanProcessor() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-white hover:bg-emerald-100 border border-emerald-300 rounded-lg shadow-xs"
                   >
                     <Download className="w-3.5 h-3.5 text-emerald-600" />
-                    <span className="truncate max-w-[200px]">File {i + 1}: {res.name}</span>
+                    <span className="truncate max-w-[340px]">
+                      {processedResults.files.length === 1 ? res.name : `File ${i + 1}: ${res.name}`}
+                    </span>
                   </a>
                 ))}
               </div>
@@ -1865,7 +1899,8 @@ export function LessonPlanProcessor() {
             </CardHeader>
             <CardContent className="text-[11px] text-amber-700 space-y-1.5 leading-relaxed">
               <p>• <strong>Ngày dạy</strong> tự đặt vào <strong>Tuần kế tiếp</strong> của tuần soạn; <strong>Ký duyệt</strong> tự tính vào <strong>Thứ 7</strong>.</p>
-              <p>• Khi tải nhiều giáo án (VD 3 tiết + 2 tiết cho môn 2 tiết/tuần), phần mềm tự nối tiếp vào <strong>tiết dư giữa tuần</strong>.</p>
+              <p>• Khi tải nhiều giáo án (VD 3 tiết + 2 tiết cho môn 2 tiết/tuần), phần mềm tự nối tiếp vào <strong>tiết dư giữa tuần</strong> và <strong>gộp thành 1 file Word</strong>.</p>
+              <p>• File gộp chỉ giữ <strong>1 phần ký duyệt ở cuối</strong>, ngày ký tự động lấy theo <strong>Giáo án số 1</strong>.</p>
               <p>• Có thể thêm <strong>Ngày nghỉ lễ</strong> ở Phần 1 để tự động trượt tiết sang buổi học kế tiếp mà không lệch PPCT.</p>
             </CardContent>
           </Card>
@@ -2385,21 +2420,15 @@ export function LessonPlanProcessor() {
                       </span>
                     </div>
                   ) : (
-                    <div className="space-y-1.5 text-[11px] bg-amber-50/90 p-2.5 rounded-lg border border-amber-200/70 text-amber-900">
+                    <div className="space-y-1 text-[11px] bg-amber-50/90 p-2.5 rounded-lg border border-amber-200/70 text-amber-900">
                       <div className="font-semibold text-amber-950 flex items-center gap-1.5">
-                        <span>✍️ Ngày ký duyệt dự kiến cho {files.length} file:</span>
+                        <span>✍️ Gộp {files.length} giáo án vào 1 file — chỉ 1 phần ký duyệt ở cuối:</span>
                       </div>
-                      <div className="space-y-1 pl-1">
-                        {files.map((f, idx) => (
-                          <div key={f.id || idx} className="flex items-baseline gap-2">
-                            <span className="font-semibold text-amber-900 shrink-0">
-                              File {idx + 1} {computedByFile[idx]?.weekRangeLabel ? `(T.${computedByFile[idx].weekRangeLabel})` : f.weekNumber ? `(T.${f.weekNumber})` : ''}:
-                            </span>
-                            <span className="font-bold text-amber-800">
-                              {reflectionSettings.location || 'Đường Hào'}, {getFileSigningDate(f, idx)}
-                            </span>
-                          </div>
-                        ))}
+                      <div className="font-bold text-amber-800 pl-1">
+                        {reflectionSettings.location || 'Đường Hào'}, {getFileSigningDate(files[0], 0)}
+                      </div>
+                      <div className="text-[10px] text-amber-700/90 pl-1">
+                        (Ngày ký tự động lấy theo <strong>Giáo án số 1</strong>{computedByFile[0]?.weekRangeLabel ? ` — Tuần ${computedByFile[0].weekRangeLabel}` : ''})
                       </div>
                     </div>
                   )}

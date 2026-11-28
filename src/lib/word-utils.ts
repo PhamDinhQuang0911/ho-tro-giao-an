@@ -1059,95 +1059,7 @@ function cleanTrailingSignatureAndReflection(bodyContent: string): { cleanBody: 
   return { cleanBody: content, sectPrXml };
 }
 
-export async function processWordFile(file: File, options: ProcessingOptions, onLog?: (msg: string) => void): Promise<Blob> {
-  const arrayBuffer = await file.arrayBuffer();
-  const zip = await JSZip.loadAsync(arrayBuffer);
-  
-  const documentXmlPath = 'word/document.xml';
-  const documentXml = await zip.file(documentXmlPath)?.async('string');
-  
-  if (!documentXml) {
-    throw new Error('Không tìm thấy nội dung tài liệu Word.');
-  }
-
-  // Apply string-based merge BEFORE DOM parsing
-  const rawXmlToProcess = options.mergePeriods ? mergePeriodsByString(documentXml) : documentXml;
-
-  const parser = new DOMParser();
-  const xmlDoc = parser.parseFromString(rawXmlToProcess, "application/xml");
-  const baseStyle = extractBaseStyles(xmlDoc);
-    
-
-  
-    // Insert Signature image if provided
-    if (options.reflection?.signatureImage) {
-      const base64 = options.reflection.signatureImage.replace(/^data:image\/\w+;base64,/, '');
-      zip.file('word/media/signature.png', base64, {base64: true});
-      
-      const contentTypesPath = '[Content_Types].xml';
-      let contentTypesXml = await zip.file(contentTypesPath)?.async('string');
-      if (contentTypesXml && !/Extension="png"/i.test(contentTypesXml)) {
-        const pngType = '<Default Extension="png" ContentType="image/png"/>';
-        contentTypesXml = contentTypesXml.replace('</Types>', pngType + '</Types>');
-        zip.file(contentTypesPath, contentTypesXml);
-      }
-      
-      const relsPath = 'word/_rels/document.xml.rels';
-      let relsXml = await zip.file(relsPath)?.async('string');
-      if (relsXml) {
-        if (!relsXml.includes('Id="rIdSig"')) {
-          const relNode = '<Relationship Id="rIdSig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/signature.png"/>';
-          relsXml = relsXml.replace('</Relationships>', relNode + '</Relationships>');
-          zip.file(relsPath, relsXml);
-        }
-      } else {
-        const newRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rIdSig" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/signature.png"/>
-</Relationships>`;
-        zip.file(relsPath, newRels);
-      }
-    }
-
-
-  // Handle NLS Integration if options provided
-  if (options.nlsOptions) {
-    onLog?.(">> Đang trích xuất nội dung văn bản...");
-    const textContext = await extractTextFromDocx(file);
-    
-    onLog?.(">> Đang kết nối AI để thiết kế Năng lực số...");
-    const prompt = createIntegrationTextPrompt(textContext, options.nlsOptions.subject, options.nlsOptions.grade, options.nlsOptions.appendixText);
-    const nlsContent = await generateCompetencyIntegration(prompt, options.nlsOptions.apiKey, options.nlsOptions.aiModel);
-    
-    onLog?.(">> Đang tích hợp Năng lực số vào file Word...");
-    const colMode: NlsColumnMode = options.nlsOptions?.nlsColumnMode || (options.nlsOptions?.addNlsColumn ? 'col3' : 'col1');
-    await injectNLSIntoDocx(zip, nlsContent, (msg) => onLog?.(msg), colMode);
-  }
-
-  const { xml: headerXml, earliestTeachingDate } = generateHeaderXml(options, baseStyle);
-  const reflectionXml = options.reflection 
-    ? generateReflectionXml(options.reflection, baseStyle, earliestTeachingDate, options.prepDate, options.weekOffset) 
-    : '';
-  
-  // Re-read documentXml because NLS might have changed it
-  let currentDocXml = await zip.file(documentXmlPath)?.async('string') || documentXml;
-  
-  // Find the start and end of the body
-  const bodyStartTag = '<w:body>';
-  const bodyEndTag = '</w:body>';
-  const bodyStartIndex = currentDocXml.indexOf(bodyStartTag);
-  const bodyEndIndex = currentDocXml.lastIndexOf(bodyEndTag);
-  
-  if (bodyStartIndex === -1 || bodyEndIndex === -1) {
-    throw new Error('Định dạng file Word không hợp lệ.');
-  }
-
-  let bodyContent = currentDocXml.slice(bodyStartIndex + bodyStartTag.length, bodyEndIndex);
-
-  // IMPROVED CLEANUP LOGIC:
-  // We want to remove all leading paragraphs and tables that look like the old header.
-  // We'll loop through elements at the beginning and remove them if they match header patterns.
-  
+function cleanLeadingHeader(bodyContent: string): string {
   const headerPatterns = [
     /Tuần\s*:/i,
     /Tiết\s*PPCT\s*:/i,
@@ -1161,81 +1073,769 @@ export async function processWordFile(file: File, options: ProcessingOptions, on
 
   while (changed) {
     changed = false;
-    
-    // Find the first element (paragraph or table)
-    const pStart = cleanBodyContent.indexOf('<w:p');
-    const tblStart = cleanBodyContent.indexOf('<w:tbl>');
-    
-    // Determine which comes first
+
+    const pPlain = cleanBodyContent.indexOf('<w:p>');
+    const pAttr = cleanBodyContent.indexOf('<w:p ');
+    const pCandidates = [pPlain, pAttr].filter(idx => idx !== -1);
+    const pStart = pCandidates.length > 0 ? Math.min(...pCandidates) : -1;
+
+    const tblPlain = cleanBodyContent.indexOf('<w:tbl>');
+    const tblAttr = cleanBodyContent.indexOf('<w:tbl ');
+    const tblCandidates = [tblPlain, tblAttr].filter(idx => idx !== -1);
+    const tblStart = tblCandidates.length > 0 ? Math.min(...tblCandidates) : -1;
+
     let elementStart = -1;
     let elementEnd = -1;
 
     if (pStart !== -1 && (tblStart === -1 || pStart < tblStart)) {
-      elementStart = pStart;
-      elementEnd = cleanBodyContent.indexOf('</w:p>', pStart) + 6;
+      const closeIdx = cleanBodyContent.indexOf('</w:p>', pStart);
+      if (closeIdx !== -1) {
+        elementStart = pStart;
+        elementEnd = closeIdx + 6;
+      }
     } else if (tblStart !== -1) {
-      elementStart = tblStart;
-      elementEnd = cleanBodyContent.indexOf('</w:tbl>', tblStart) + 8;
+      const closeIdx = cleanBodyContent.indexOf('</w:tbl>', tblStart);
+      if (closeIdx !== -1) {
+        elementStart = tblStart;
+        elementEnd = closeIdx + 8;
+      }
     }
 
-    // If we found an element near the beginning (within first 100 chars of current start)
-    if (elementStart !== -1 && elementStart < 100) {
+    if (elementStart !== -1 && elementStart < 100 && elementEnd > elementStart) {
       const elementContent = cleanBodyContent.slice(elementStart, elementEnd);
-      
-      // Check if this element contains any header keywords
-      // We strip XML tags for better matching
       const plainText = elementContent.replace(/<[^>]+>/g, '');
-      
+
       if (headerPatterns.some(pattern => pattern.test(plainText)) || plainText.trim() === '') {
-        // It's a header element or empty, remove it
         cleanBodyContent = cleanBodyContent.slice(elementEnd);
         changed = true;
       }
     }
   }
 
-  // Clean trailing signature / reflection using robust tag matching
-  const { cleanBody: finalCleanBody, sectPrXml } = cleanTrailingSignatureAndReflection(cleanBodyContent);
+  return cleanBodyContent;
+}
 
-  let newDocumentXml = 
-    currentDocXml.slice(0, bodyStartIndex + bodyStartTag.length) + 
-    headerXml + 
-    finalCleanBody + 
-    reflectionXml + 
-    sectPrXml + 
-    currentDocXml.slice(bodyEndIndex);
+function getXmlAttr(tag: string, attrName: string): string | null {
+  const re = new RegExp(`(?:^|\\s)${attrName}="([^"]*)"`);
+  const m = tag.match(re);
+  return m ? m[1] : null;
+}
 
-  // If signature image is embedded, ensure namespaces exist on w:document
-  if (options.reflection?.signatureImage) {
-    const namespacesToAdd = [
-      { prefix: 'xmlns:r', uri: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships' },
-      { prefix: 'xmlns:wp', uri: 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' },
-      { prefix: 'xmlns:a', uri: 'http://schemas.openxmlformats.org/drawingml/2006/main' },
-      { prefix: 'xmlns:pic', uri: 'http://schemas.openxmlformats.org/drawingml/2006/picture' },
-    ];
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-    for (const ns of namespacesToAdd) {
-      if (!newDocumentXml.includes(`${ns.prefix}=`)) {
-        newDocumentXml = newDocumentXml.replace('<w:document ', `<w:document ${ns.prefix}="${ns.uri}" `);
+function extractBodyRange(docXml: string): {
+  bodyOpenEnd: number;
+  bodyEndIndex: number;
+  bodyContent: string;
+} {
+  const bodyOpenMatch = docXml.match(/<w:body(?:\s[^>]*)?>/);
+  if (!bodyOpenMatch || bodyOpenMatch.index === undefined) {
+    throw new Error('Định dạng file Word không hợp lệ.');
+  }
+  const bodyOpenEnd = bodyOpenMatch.index + bodyOpenMatch[0].length;
+  const bodyEndIndex = docXml.lastIndexOf('</w:body>');
+  if (bodyEndIndex === -1 || bodyEndIndex < bodyOpenEnd) {
+    throw new Error('Định dạng file Word không hợp lệ.');
+  }
+  return {
+    bodyOpenEnd,
+    bodyEndIndex,
+    bodyContent: docXml.slice(bodyOpenEnd, bodyEndIndex),
+  };
+}
+
+const DRAWING_NAMESPACES = [
+  { prefix: 'xmlns:r', uri: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships' },
+  { prefix: 'xmlns:wp', uri: 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' },
+  { prefix: 'xmlns:a', uri: 'http://schemas.openxmlformats.org/drawingml/2006/main' },
+  { prefix: 'xmlns:pic', uri: 'http://schemas.openxmlformats.org/drawingml/2006/picture' },
+];
+
+function ensureDocumentNamespaces(docXml: string, namespaces = DRAWING_NAMESPACES): string {
+  let result = docXml;
+  for (const ns of namespaces) {
+    if (!result.includes(`${ns.prefix}=`)) {
+      result = result.replace('<w:document', `<w:document ${ns.prefix}="${ns.uri}"`);
+    }
+  }
+  return result;
+}
+
+interface PreparedDocxPart {
+  zip: JSZip;
+  documentXml: string;
+  headerXml: string;
+  cleanBody: string;
+  sectPrXml: string;
+  baseStyle: { font?: string; size?: string };
+  earliestTeachingDate: Date | null;
+}
+
+async function prepareProcessedDocxPart(
+  file: File,
+  options: ProcessingOptions,
+  onLog?: (msg: string) => void
+): Promise<PreparedDocxPart> {
+  const arrayBuffer = await file.arrayBuffer();
+  const zip = await JSZip.loadAsync(arrayBuffer);
+
+  const documentXmlPath = 'word/document.xml';
+  const documentXml = await zip.file(documentXmlPath)?.async('string');
+
+  if (!documentXml) {
+    throw new Error('Không tìm thấy nội dung tài liệu Word.');
+  }
+
+  // Apply string-based merge BEFORE DOM parsing & persist back to zip
+  const rawXmlToProcess = options.mergePeriods ? mergePeriodsByString(documentXml) : documentXml;
+  if (options.mergePeriods) {
+    zip.file(documentXmlPath, rawXmlToProcess);
+  }
+
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(rawXmlToProcess, 'application/xml');
+  const baseStyle = extractBaseStyles(xmlDoc);
+
+  if (options.nlsOptions) {
+    onLog?.('>> Đang trích xuất nội dung văn bản...');
+    const textContext = await extractTextFromDocx(file);
+
+    onLog?.('>> Đang kết nối AI để thiết kế Năng lực số...');
+    const prompt = createIntegrationTextPrompt(
+      textContext,
+      options.nlsOptions.subject,
+      options.nlsOptions.grade,
+      options.nlsOptions.appendixText
+    );
+    const nlsContent = await generateCompetencyIntegration(
+      prompt,
+      options.nlsOptions.apiKey,
+      options.nlsOptions.aiModel
+    );
+
+    onLog?.('>> Đang tích hợp Năng lực số vào file Word...');
+    const colMode: NlsColumnMode =
+      options.nlsOptions?.nlsColumnMode || (options.nlsOptions?.addNlsColumn ? 'col3' : 'col1');
+    await injectNLSIntoDocx(zip, nlsContent, (msg) => onLog?.(msg), colMode);
+  }
+
+  const { xml: headerXml, earliestTeachingDate } = generateHeaderXml(options, baseStyle);
+
+  // Re-read documentXml because NLS might have modified it
+  const currentDocXml = (await zip.file(documentXmlPath)?.async('string')) || rawXmlToProcess;
+  const { bodyContent } = extractBodyRange(currentDocXml);
+
+  const cleanBodyContent = cleanLeadingHeader(bodyContent);
+  const { cleanBody, sectPrXml } = cleanTrailingSignatureAndReflection(cleanBodyContent);
+
+  return {
+    zip,
+    documentXml: currentDocXml,
+    headerXml,
+    cleanBody,
+    sectPrXml,
+    baseStyle,
+    earliestTeachingDate,
+  };
+}
+
+const SKIP_MERGE_REL_TYPES = new Set([
+  'styles',
+  'styleswitheffects',
+  'settings',
+  'websettings',
+  'fonttable',
+  'theme',
+  'numbering',
+  'header',
+  'footer',
+  'footnotes',
+  'endnotes',
+  'comments',
+  'customxml',
+  'glossarydocument',
+  'people',
+  'numberingdefinitions',
+  'attachedtemplate',
+]);
+
+interface BaseMergeState {
+  baseZip: JSZip;
+  baseDocOpenTag: string;
+  contentTypesXml: string;
+  relsXml: string;
+  numberingXml: string | null;
+  maxAbstractNumId: number;
+  maxNumId: number;
+  stylesXml: string | null;
+  existingStyleIds: Set<string>;
+  oleObjectCounter: number;
+}
+
+async function initBaseMergeState(baseZip: JSZip, baseDocXml: string): Promise<BaseMergeState> {
+  const docOpenMatch = baseDocXml.match(/<w:document\b[^>]*>/);
+  if (!docOpenMatch) {
+    throw new Error('Không tìm thấy thẻ gốc <w:document> trong file Word đầu tiên.');
+  }
+
+  const contentTypesXml =
+    (await baseZip.file('[Content_Types].xml')?.async('string')) ||
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>';
+
+  const relsXml =
+    (await baseZip.file('word/_rels/document.xml.rels')?.async('string')) ||
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+
+  const numberingXml = (await baseZip.file('word/numbering.xml')?.async('string')) || null;
+  let maxAbstractNumId = 0;
+  let maxNumId = 0;
+  if (numberingXml) {
+    let m: RegExpExecArray | null;
+    const absRe = /<w:abstractNum\b[^>]*w:abstractNumId="(\d+)"/g;
+    while ((m = absRe.exec(numberingXml)) !== null) {
+      const n = parseInt(m[1], 10);
+      if (!isNaN(n) && n > maxAbstractNumId) maxAbstractNumId = n;
+    }
+    const numRe = /<w:num\b[^>]*w:numId="(\d+)"/g;
+    while ((m = numRe.exec(numberingXml)) !== null) {
+      const n = parseInt(m[1], 10);
+      if (!isNaN(n) && n > maxNumId) maxNumId = n;
+    }
+  }
+
+  const stylesXml = (await baseZip.file('word/styles.xml')?.async('string')) || null;
+  const existingStyleIds = new Set<string>();
+  if (stylesXml) {
+    let m: RegExpExecArray | null;
+    const styleRe = /<w:style\b[^>]*w:styleId="([^"]+)"/g;
+    while ((m = styleRe.exec(stylesXml)) !== null) {
+      existingStyleIds.add(m[1]);
+    }
+  }
+
+  return {
+    baseZip,
+    baseDocOpenTag: docOpenMatch[0],
+    contentTypesXml,
+    relsXml,
+    numberingXml,
+    maxAbstractNumId,
+    maxNumId,
+    stylesXml,
+    existingStyleIds,
+    oleObjectCounter: 1,
+  };
+}
+
+function mergeDocOpenTagNamespaces(baseOpenTag: string, secDocXml: string): string {
+  const secOpenMatch = secDocXml.match(/<w:document\b[^>]*>/);
+  if (!secOpenMatch) return baseOpenTag;
+  const secOpenTag = secOpenMatch[0];
+  let updated = baseOpenTag;
+
+  const xmlnsRe = /\b(xmlns:[a-zA-Z0-9_-]+)="([^"]*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = xmlnsRe.exec(secOpenTag)) !== null) {
+    const attrName = m[1];
+    const attrVal = m[2];
+    if (!new RegExp(`\\b${escapeRegExp(attrName)}=`).test(updated)) {
+      updated = updated.replace(/>$/, ` ${attrName}="${attrVal}">`);
+    }
+  }
+
+  const secIgnorable = getXmlAttr(secOpenTag, 'mc:Ignorable');
+  if (secIgnorable && updated.includes('xmlns:mc=')) {
+    const tokens = secIgnorable
+      .split(/\s+/)
+      .filter(Boolean)
+      .filter(p => new RegExp(`\\bxmlns:${escapeRegExp(p)}=`).test(updated));
+
+    if (tokens.length > 0) {
+      const baseIgnorable = getXmlAttr(updated, 'mc:Ignorable');
+      if (baseIgnorable !== null) {
+        const merged = Array.from(new Set([...baseIgnorable.split(/\s+/).filter(Boolean), ...tokens])).join(' ');
+        updated = updated.replace(/\bmc:Ignorable="[^"]*"/, `mc:Ignorable="${merged}"`);
+      } else {
+        updated = updated.replace(/>$/, ` mc:Ignorable="${tokens.join(' ')}">`);
       }
     }
   }
 
-  zip.file(documentXmlPath, newDocumentXml);
-  
-  // Handle Header/Footer (applies to zip, [Content_Types].xml, rels, and document.xml)
-  if (options.headerFooter && 
-     (options.headerFooter.topLeft || options.headerFooter.topRight || 
-      options.headerFooter.bottomLeft || options.headerFooter.bottomRight)) {
+  return updated;
+}
+
+function appendBeforeClosingRoot(xml: string, closingTag: string, snippet: string): string {
+  if (!snippet) return xml;
+  if (xml.includes(closingTag)) {
+    return xml.replace(closingTag, `${snippet}${closingTag}`);
+  }
+  return xml;
+}
+
+function normalizeXmlRootForAppend(xml: string, rootTagName: string): string {
+  const selfClosing = new RegExp(`(<${escapeRegExp(rootTagName)}\\b[^>]*)/>`);
+  if (!xml.includes(`</${rootTagName}>`) && selfClosing.test(xml)) {
+    return xml.replace(selfClosing, `$1></${rootTagName}>`);
+  }
+  return xml;
+}
+
+async function mergeSecondaryPartIntoBaseZip(
+  state: BaseMergeState,
+  secZip: JSZip,
+  secDocXml: string,
+  rawSecBody: string,
+  fileIdx: number
+): Promise<string> {
+  let secBody = rawSecBody;
+
+  // 1. Merge namespaces and mc:Ignorable onto base <w:document>
+  state.baseDocOpenTag = mergeDocOpenTagNamespaces(state.baseDocOpenTag, secDocXml);
+
+  // 2. Merge missing <Default> extensions from secondary [Content_Types].xml
+  const secCtXml = await secZip.file('[Content_Types].xml')?.async('string');
+  const secOverrideByPart = new Map<string, string>();
+  if (secCtXml) {
+    const defRe = /<Default\b[^>]*\/?>/gi;
+    let dm: RegExpExecArray | null;
+    while ((dm = defRe.exec(secCtXml)) !== null) {
+      const ext = getXmlAttr(dm[0], 'Extension');
+      const ct = getXmlAttr(dm[0], 'ContentType');
+      if (ext && ct && !new RegExp(`Extension=["']${escapeRegExp(ext)}["']`, 'i').test(state.contentTypesXml)) {
+        state.contentTypesXml = appendBeforeClosingRoot(
+          state.contentTypesXml,
+          '</Types>',
+          `<Default Extension="${ext}" ContentType="${ct}"/>`
+        );
+      }
+    }
+
+    const ovRe = /<Override\b[^>]*\/?>/gi;
+    let om: RegExpExecArray | null;
+    while ((om = ovRe.exec(secCtXml)) !== null) {
+      const partName = getXmlAttr(om[0], 'PartName');
+      const ct = getXmlAttr(om[0], 'ContentType');
+      if (partName && ct) {
+        secOverrideByPart.set(partName, ct);
+      }
+    }
+  }
+
+  // 3. Remap and copy body-referenced relationships (images, OLE objects, hyperlinks, etc.)
+  const secRelsXml = await secZip.file('word/_rels/document.xml.rels')?.async('string');
+  const rIdMap = new Map<string, string>();
+  if (secRelsXml) {
+    state.relsXml = normalizeXmlRootForAppend(state.relsXml, 'Relationships');
+    const relTagRe = /<Relationship\b[^>]*?(?:\/>|><\/Relationship>)/gi;
+    let rm: RegExpExecArray | null;
+    let relCounter = 1;
+
+    while ((rm = relTagRe.exec(secRelsXml)) !== null) {
+      const tag = rm[0];
+      const oldId = getXmlAttr(tag, 'Id');
+      const relType = getXmlAttr(tag, 'Type');
+      const target = getXmlAttr(tag, 'Target');
+      const targetMode = getXmlAttr(tag, 'TargetMode');
+
+      if (!oldId || !relType || !target) continue;
+
+      const shortType = (relType.split('/').pop() || '').toLowerCase();
+      if (SKIP_MERGE_REL_TYPES.has(shortType)) continue;
+
+      const newRId = `rIdM${fileIdx}_${relCounter++}`;
+      rIdMap.set(oldId, newRId);
+
+      if (targetMode && targetMode.toLowerCase() === 'external') {
+        state.relsXml = appendBeforeClosingRoot(
+          state.relsXml,
+          '</Relationships>',
+          `<Relationship Id="${newRId}" Type="${relType}" Target="${target}" TargetMode="External"/>`
+        );
+        continue;
+      }
+
+      const normalizedTarget = target.replace(/\\/g, '/');
+      const cleanTarget = normalizedTarget.startsWith('/')
+        ? normalizedTarget.slice(1)
+        : normalizedTarget.startsWith('../')
+          ? normalizedTarget.slice(3)
+          : `word/${normalizedTarget.replace(/^\.\//, '')}`;
+      const zipEntry = secZip.file(cleanTarget);
+      if (!zipEntry) continue;
+
+      const bytes = await zipEntry.async('uint8array');
+      const relFromWord = cleanTarget.startsWith('word/') ? cleanTarget.slice(5) : cleanTarget;
+      const slashIdx = relFromWord.lastIndexOf('/');
+      const rawDir = slashIdx !== -1 ? relFromWord.slice(0, slashIdx) : '';
+      const baseName = slashIdx !== -1 ? relFromWord.slice(slashIdx + 1) : relFromWord;
+      const safeDir = !rawDir || rawDir.includes('..')
+        ? (shortType.includes('oleobject') ? 'embeddings' : 'media')
+        : rawDir;
+
+      const newRelTarget = `${safeDir}/m${fileIdx}_${baseName}`;
+      const newZipPath = `word/${newRelTarget}`;
+      state.baseZip.file(newZipPath, bytes);
+
+      const overrideCt = secOverrideByPart.get('/' + cleanTarget);
+      if (overrideCt && !state.contentTypesXml.includes(`PartName="/${newZipPath}"`)) {
+        state.contentTypesXml = appendBeforeClosingRoot(
+          state.contentTypesXml,
+          '</Types>',
+          `<Override PartName="/${newZipPath}" ContentType="${overrideCt}"/>`
+        );
+      }
+
+      state.relsXml = appendBeforeClosingRoot(
+        state.relsXml,
+        '</Relationships>',
+        `<Relationship Id="${newRId}" Type="${relType}" Target="${newRelTarget}"/>`
+      );
+    }
+  }
+
+  if (rIdMap.size > 0) {
+    secBody = secBody.replace(
+      /\b(r:(?:id|embed|link|blip)|o:relid)="([^"]+)"/g,
+      (full, attr, oldId) => {
+        const mapped = rIdMap.get(oldId);
+        return mapped ? `${attr}="${mapped}"` : full;
+      }
+    );
+  }
+
+  // 4. Remap VML shapetype/shape/OLEObject/DrawingML/bookmark IDs so multi-doc merges never collide
+  const shapetypeIds = new Set<string>();
+  const shapetypeRe = /<v:shapetype\b[^>]*>/g;
+  let stm: RegExpExecArray | null;
+  while ((stm = shapetypeRe.exec(secBody)) !== null) {
+    const idVal = getXmlAttr(stm[0], 'id');
+    if (idVal) shapetypeIds.add(idVal);
+  }
+  if (shapetypeIds.size > 0) {
+    secBody = secBody.replace(/<v:shapetype\b[^>]*>/g, (tag) => {
+      const idVal = getXmlAttr(tag, 'id');
+      return idVal && shapetypeIds.has(idVal)
+        ? tag.replace(/\bid="([^"]*)"/, `id="${idVal}_m${fileIdx}"`)
+        : tag;
+    });
+    secBody = secBody.replace(/<v:shape\b[^>]*>/g, (tag) => {
+      const typeVal = getXmlAttr(tag, 'type');
+      if (typeVal && typeVal.startsWith('#')) {
+        const rawTypeId = typeVal.slice(1);
+        if (shapetypeIds.has(rawTypeId)) {
+          return tag.replace(/\btype="#([^"]*)"/, `type="#${rawTypeId}_m${fileIdx}"`);
+        }
+      }
+      return tag;
+    });
+  }
+
+  // Keep exact 1:1 pairing between <v:shape id="..."> and <o:OLEObject ShapeID="...">
+  secBody = secBody.replace(/<v:shape\b[^>]*>/g, (tag) =>
+    tag.replace(/\bid="([^"]+)"/, `id="$1_m${fileIdx}"`)
+  );
+  secBody = secBody.replace(/<o:OLEObject\b[^>]*>/g, (tag) => {
+    let next = tag.replace(/\bShapeID="([^"]+)"/, `ShapeID="$1_m${fileIdx}"`);
+    const nextObjId = `_${1800000000 + fileIdx * 100000 + state.oleObjectCounter++}`;
+    next = next.replace(/\bObjectID="[^"]*"/, `ObjectID="${nextObjId}"`);
+    return next;
+  });
+
+  const idOffset = fileIdx * 100000;
+  secBody = secBody.replace(/<(wp:docPr|pic:cNvPr|wps:cNvPr|wpg:cNvPr)\b[^>]*>/g, (tag) =>
+    tag.replace(/\bid="(\d+)"/, (_m, num) => `id="${parseInt(num, 10) + idOffset}"`)
+  );
+  secBody = secBody.replace(/<w:bookmarkStart\b[^>]*>/g, (tag) => {
+    let next = tag.replace(/\bw:id="(\d+)"/, (_m, num) => `w:id="${parseInt(num, 10) + idOffset}"`);
+    next = next.replace(/\bw:name="([^"]+)"/, (_m, name) =>
+      name === '_GoBack' ? `w:name="${name}"` : `w:name="${name}_m${fileIdx}"`
+    );
+    return next;
+  });
+  secBody = secBody.replace(/<w:bookmarkEnd\b[^>]*>/g, (tag) =>
+    tag.replace(/\bw:id="(\d+)"/, (_m, num) => `w:id="${parseInt(num, 10) + idOffset}"`)
+  );
+
+  // 5. Merge word/numbering.xml (preserving <w:abstractNum> strictly before <w:num>)
+  const secNumberingXml = await secZip.file('word/numbering.xml')?.async('string');
+  if (secNumberingXml) {
+    if (state.numberingXml === null) {
+      state.numberingXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>';
+      if (!state.contentTypesXml.includes('PartName="/word/numbering.xml"')) {
+        state.contentTypesXml = appendBeforeClosingRoot(
+          state.contentTypesXml,
+          '</Types>',
+          '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        );
+      }
+      if (!/Target="\/?(?:word\/)?numbering\.xml"/i.test(state.relsXml)) {
+        state.relsXml = normalizeXmlRootForAppend(state.relsXml, 'Relationships');
+        state.relsXml = appendBeforeClosingRoot(
+          state.relsXml,
+          '</Relationships>',
+          '<Relationship Id="rIdNumMerge" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        );
+      }
+    } else {
+      state.numberingXml = normalizeXmlRootForAppend(state.numberingXml, 'w:numbering');
+    }
+
+    const abstractNumMap = new Map<string, string>();
+    const remappedAbstractBlocks: string[] = [];
+    const absBlockRe = /<w:abstractNum\b[^>]*>[\s\S]*?<\/w:abstractNum>/g;
+    let abm: RegExpExecArray | null;
+    while ((abm = absBlockRe.exec(secNumberingXml)) !== null) {
+      let block = abm[0];
+      const openMatch = block.match(/^<w:abstractNum\b[^>]*>/);
+      const oldAbsId = openMatch ? getXmlAttr(openMatch[0], 'w:abstractNumId') : null;
+      if (!oldAbsId) continue;
+
+      const newAbsId = String(++state.maxAbstractNumId);
+      abstractNumMap.set(oldAbsId, newAbsId);
+
+      block = block
+        .replace(/^(<w:abstractNum\b[^>]*?)\bw:abstractNumId="[^"]*"/, `$1w:abstractNumId="${newAbsId}"`)
+        .replace(/<w:lvlPicBulletId\b[^>]*\/>/g, '');
+      remappedAbstractBlocks.push(block);
+    }
+
+    const numIdMap = new Map<string, string>();
+    const remappedNumBlocks: string[] = [];
+    const numBlockRe = /<w:num\b[^>]*>[\s\S]*?<\/w:num>/g;
+    let nm: RegExpExecArray | null;
+    while ((nm = numBlockRe.exec(secNumberingXml)) !== null) {
+      let block = nm[0];
+      const openMatch = block.match(/^<w:num\b[^>]*>/);
+      const oldNumId = openMatch ? getXmlAttr(openMatch[0], 'w:numId') : null;
+      if (!oldNumId || oldNumId === '0') continue;
+
+      const newNumId = String(++state.maxNumId);
+      numIdMap.set(oldNumId, newNumId);
+
+      block = block
+        .replace(/^(<w:num\b[^>]*?)\bw:numId="[^"]*"/, `$1w:numId="${newNumId}"`)
+        .replace(/<w:abstractNumId\b([^>]*?)w:val="([^"]*)"/g, (full, before, refAbsId) => {
+          const mappedAbs = abstractNumMap.get(refAbsId);
+          return mappedAbs ? `<w:abstractNumId${before}w:val="${mappedAbs}"` : full;
+        });
+      remappedNumBlocks.push(block);
+    }
+
+    if (remappedAbstractBlocks.length > 0) {
+      const absInsert = remappedAbstractBlocks.join('');
+      const firstNumMatch = state.numberingXml.match(/<w:num\b/);
+      if (firstNumMatch && firstNumMatch.index !== undefined) {
+        state.numberingXml =
+          state.numberingXml.slice(0, firstNumMatch.index) +
+          absInsert +
+          state.numberingXml.slice(firstNumMatch.index);
+      } else {
+        state.numberingXml = appendBeforeClosingRoot(state.numberingXml, '</w:numbering>', absInsert);
+      }
+    }
+
+    if (remappedNumBlocks.length > 0) {
+      state.numberingXml = appendBeforeClosingRoot(state.numberingXml, '</w:numbering>', remappedNumBlocks.join(''));
+    }
+
+    if (numIdMap.size > 0) {
+      secBody = secBody.replace(/<w:numId\b([^>]*?)w:val="([^"]*)"/g, (full, before, oldNumId) => {
+        if (oldNumId === '0') return full;
+        const mappedNum = numIdMap.get(oldNumId);
+        return mappedNum ? `<w:numId${before}w:val="${mappedNum}"` : full;
+      });
+    }
+  }
+
+  // 6. Merge non-colliding style definitions from secondary word/styles.xml
+  const secStylesXml = await secZip.file('word/styles.xml')?.async('string');
+  if (state.stylesXml && secStylesXml) {
+    state.stylesXml = normalizeXmlRootForAppend(state.stylesXml, 'w:styles');
+    const styleBlockRe = /<w:style\b[^>]*>[\s\S]*?<\/w:style>/g;
+    const newStyleBlocks: string[] = [];
+    let sm: RegExpExecArray | null;
+    while ((sm = styleBlockRe.exec(secStylesXml)) !== null) {
+      const block = sm[0];
+      const openMatch = block.match(/^<w:style\b[^>]*>/);
+      const styleId = openMatch ? getXmlAttr(openMatch[0], 'w:styleId') : null;
+      if (!styleId || state.existingStyleIds.has(styleId)) continue;
+
+      state.existingStyleIds.add(styleId);
+      // Do not allow secondary styles to override base document default style
+      const safeBlock = block.replace(/^(<w:style\b[^>]*?)\s+w:default="(?:1|true)"/i, '$1');
+      newStyleBlocks.push(safeBlock);
+    }
+
+    if (newStyleBlocks.length > 0) {
+      state.stylesXml = appendBeforeClosingRoot(state.stylesXml, '</w:styles>', newStyleBlocks.join(''));
+    }
+  }
+
+  // 7. Strip mid-document sectPr & unmerged footnote/endnote/comment references from secondary body
+  secBody = secBody
+    .replace(/<w:sectPr\b[^>]*>[\s\S]*?<\/w:sectPr>/g, '')
+    .replace(/<w:footnoteReference\b[^>]*\/>/g, '')
+    .replace(/<w:endnoteReference\b[^>]*\/>/g, '')
+    .replace(/<w:commentRangeStart\b[^>]*\/>/g, '')
+    .replace(/<w:commentRangeEnd\b[^>]*\/>/g, '')
+    .replace(/<w:commentReference\b[^>]*\/>/g, '');
+
+  return secBody;
+}
+
+function flushMergeStateToZip(state: BaseMergeState): void {
+  state.baseZip.file('[Content_Types].xml', state.contentTypesXml);
+  state.baseZip.file('word/_rels/document.xml.rels', state.relsXml);
+  if (state.numberingXml !== null) {
+    state.baseZip.file('word/numbering.xml', state.numberingXml);
+  }
+  if (state.stylesXml !== null) {
+    state.baseZip.file('word/styles.xml', state.stylesXml);
+  }
+}
+
+export async function processWordFile(file: File, options: ProcessingOptions, onLog?: (msg: string) => void): Promise<Blob> {
+  const prepared = await prepareProcessedDocxPart(file, options, onLog);
+  const { zip, documentXml, headerXml, cleanBody, sectPrXml, baseStyle, earliestTeachingDate } = prepared;
+
+  // Embed signature image once if provided
+  if (options.reflection?.signatureImage) {
+    await embedSignatureToZip(zip, options.reflection.signatureImage);
+  }
+
+  const reflectionXml = options.reflection
+    ? generateReflectionXml(options.reflection, baseStyle, earliestTeachingDate, options.prepDate, options.weekOffset)
+    : '';
+
+  const { bodyOpenEnd, bodyEndIndex } = extractBodyRange(documentXml);
+  let newDocumentXml =
+    documentXml.slice(0, bodyOpenEnd) +
+    headerXml +
+    cleanBody +
+    reflectionXml +
+    sectPrXml +
+    documentXml.slice(bodyEndIndex);
+
+  if (options.reflection?.signatureImage) {
+    newDocumentXml = ensureDocumentNamespaces(newDocumentXml);
+  }
+
+  zip.file('word/document.xml', newDocumentXml);
+
+  if (
+    options.headerFooter &&
+    (options.headerFooter.topLeft ||
+      options.headerFooter.topRight ||
+      options.headerFooter.bottomLeft ||
+      options.headerFooter.bottomRight)
+  ) {
     await applyHeaderFooterToZip(zip, options.headerFooter);
   }
 
-  const output = await zip.generateAsync({
+  return zip.generateAsync({
     type: 'blob',
     mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
+}
 
-  return output;
+export interface MergeLessonPlanInput {
+  file: File;
+  options: ProcessingOptions;
+}
+
+const MERGE_PAGE_BREAK_XML = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+
+/**
+ * Processes all lesson plans (keeping each plan's chained week/period schedule & NLS integration),
+ * merges them into a single .docx separated by page breaks, strips intermediate signatures,
+ * and appends ONE reflection & signature block at the very end using File 1's signing date.
+ */
+export async function processAndMergeWordFiles(
+  items: MergeLessonPlanInput[],
+  onLog?: (msg: string) => void
+): Promise<Blob> {
+  if (items.length === 0) {
+    throw new Error('Không có file giáo án nào để xử lý.');
+  }
+  if (items.length === 1) {
+    return processWordFile(items[0].file, items[0].options, onLog);
+  }
+
+  const parts: PreparedDocxPart[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const part = await prepareProcessedDocxPart(items[i].file, items[i].options, (msg) =>
+      onLog?.(`[File ${i + 1}] ${msg}`)
+    );
+    parts.push(part);
+  }
+
+  const state = await initBaseMergeState(parts[0].zip, parts[0].documentXml);
+  let combinedBody = parts[0].headerXml + parts[0].cleanBody;
+
+  for (let i = 1; i < parts.length; i++) {
+    onLog?.(`>> Đang gộp giáo án ${i + 1}/${parts.length} vào tài liệu chung...`);
+    const mergedSecBody = await mergeSecondaryPartIntoBaseZip(
+      state,
+      parts[i].zip,
+      parts[i].documentXml,
+      parts[i].cleanBody,
+      i
+    );
+    combinedBody += MERGE_PAGE_BREAK_XML + parts[i].headerXml + mergedSecBody;
+  }
+
+  // Flush merged Content_Types, rels, numbering, styles BEFORE signature/header-footer additions
+  flushMergeStateToZip(state);
+
+  const file0Options = items[0].options;
+  if (file0Options.reflection?.signatureImage) {
+    await embedSignatureToZip(state.baseZip, file0Options.reflection.signatureImage);
+  }
+
+  const singleEndReflectionXml = file0Options.reflection
+    ? generateReflectionXml(
+        file0Options.reflection,
+        parts[0].baseStyle,
+        parts[0].earliestTeachingDate,
+        file0Options.prepDate,
+        file0Options.weekOffset
+      )
+    : '';
+
+  const { bodyOpenEnd, bodyEndIndex } = extractBodyRange(parts[0].documentXml);
+  let beforeBody = parts[0].documentXml.slice(0, bodyOpenEnd);
+  beforeBody = beforeBody.replace(/<w:document\b[^>]*>/, state.baseDocOpenTag);
+
+  let newDocumentXml =
+    beforeBody +
+    combinedBody +
+    singleEndReflectionXml +
+    parts[0].sectPrXml +
+    parts[0].documentXml.slice(bodyEndIndex);
+
+  if (file0Options.reflection?.signatureImage) {
+    newDocumentXml = ensureDocumentNamespaces(newDocumentXml);
+  }
+
+  state.baseZip.file('word/document.xml', newDocumentXml);
+
+  if (
+    file0Options.headerFooter &&
+    (file0Options.headerFooter.topLeft ||
+      file0Options.headerFooter.topRight ||
+      file0Options.headerFooter.bottomLeft ||
+      file0Options.headerFooter.bottomRight)
+  ) {
+    await applyHeaderFooterToZip(state.baseZip, file0Options.headerFooter);
+  }
+
+  return state.baseZip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
 }
 
 export function calculateSignatureDimensions(signatureImage?: string, maxW = 1500000, maxH = 750000): { cx: number; cy: number } {
@@ -1316,6 +1916,29 @@ export interface QuickSignOptions {
   signatureSpace?: 'compact' | 'spacious' | 'extra';
 }
 
+function buildQuickSignReflectionConfig(options: QuickSignOptions): ReflectionSettings {
+  return {
+    enabled: true,
+    title: 'Rút kinh nghiệm',
+    contentLines: options.reflectionLines || 3,
+    approverTitle: (options.approverTitle as any) || 'TỔ TRƯỞNG KÝ DUYỆT',
+    approverName: options.approverName || '',
+    year: (options.signingDate instanceof Date ? format(options.signingDate, 'yyyy') : null) || '2026',
+    autoSigningDate: options.autoSigningDate !== false,
+    signingDateMode:
+      options.signingDateMode ||
+      (options.autoSigningDate === false ? (options.customSigningDate ? 'custom' : 'blank') : 'auto'),
+    customSigningDate: options.customSigningDate,
+    showReflection: options.showReflection ?? false,
+    showSigningDate: options.showSigningDate !== false,
+    location: options.location || 'Đường Hào',
+    teacherName: options.teacherName || 'Phạm Đình Quang',
+    insertSignature: true,
+    signatureImage: options.signatureImage,
+    signatureSpace: options.signatureSpace || 'spacious',
+  };
+}
+
 /**
  * Directly signs a Word document (.docx) at the teacher's signature slot:
  * - Detects existing signature table with 'GIÁO VIÊN THỰC HIỆN' / 'Người soạn' / 'Giáo viên giảng dạy' and inserts signature.
@@ -1327,119 +1950,118 @@ export async function signWordDocument(
   options: QuickSignOptions,
   onLog?: (msg: string) => void
 ): Promise<Blob> {
-  onLog?.(">> Đang mở file Word...");
-  const zip = await JSZip.loadAsync(file);
+  onLog?.('>> Đang mở file Word...');
+  const arrayBuffer = await file.arrayBuffer();
+  const zip = await JSZip.loadAsync(arrayBuffer);
 
-  onLog?.(">> Đang nhúng ảnh chữ ký...");
+  onLog?.('>> Đang nhúng ảnh chữ ký...');
   await embedSignatureToZip(zip, options.signatureImage);
-
-  const { cx, cy } = calculateSignatureDimensions(options.signatureImage);
-
-  const signatureDrawingXml = `
-    <w:p>
-      <w:pPr><w:jc w:val="center"/><w:spacing w:before="60" w:after="60"/></w:pPr>
-      <w:r>
-        <w:drawing>
-          <wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
-            <wp:extent cx="${cx}" cy="${cy}"/>
-            <wp:effectExtent l="0" t="0" r="0" b="0"/>
-            <wp:docPr id="99999" name="Signature"/>
-            <wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr>
-            <a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-              <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
-                <pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
-                  <pic:nvPicPr>
-                    <pic:cNvPr id="99999" name="signature.png"/>
-                    <pic:cNvPicPr/>
-                  </pic:nvPicPr>
-                  <pic:blipFill>
-                    <a:blip r:embed="rIdSig" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>
-                    <a:stretch><a:fillRect/></a:stretch>
-                  </pic:blipFill>
-                  <pic:spPr>
-                    <a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>
-                    <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
-                  </pic:spPr>
-                </pic:pic>
-              </a:graphicData>
-            </a:graphic>
-          </wp:inline>
-        </w:drawing>
-      </w:r>
-    </w:p>
-  `;
 
   const documentXmlPath = 'word/document.xml';
   let docXml = await zip.file(documentXmlPath)?.async('string');
   if (!docXml) throw new Error('Không đọc được nội dung văn bản (word/document.xml).');
 
-  // Ensure namespaces exist on w:document
-  const namespacesToAdd = [
-    { prefix: 'xmlns:r', uri: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships' },
-    { prefix: 'xmlns:wp', uri: 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' },
-    { prefix: 'xmlns:a', uri: 'http://schemas.openxmlformats.org/drawingml/2006/main' },
-    { prefix: 'xmlns:pic', uri: 'http://schemas.openxmlformats.org/drawingml/2006/picture' },
-  ];
-  for (const ns of namespacesToAdd) {
-    if (!docXml.includes(`${ns.prefix}=`)) {
-      docXml = docXml.replace('<w:document ', `<w:document ${ns.prefix}="${ns.uri}" `);
-    }
-  }
+  docXml = ensureDocumentNamespaces(docXml);
 
-  const bodyStartTag = '<w:body>';
-  const bodyEndTag = '</w:body>';
-  const bodyStartIndex = docXml.indexOf(bodyStartTag);
-  const bodyEndIndex = docXml.lastIndexOf(bodyEndTag);
+  const { bodyOpenEnd, bodyEndIndex, bodyContent } = extractBodyRange(docXml);
 
-  if (bodyStartIndex === -1 || bodyEndIndex === -1) {
-    throw new Error('Định dạng file Word không hợp lệ (không tìm thấy w:body).');
-  }
+  onLog?.('>> Đang dọn dẹp và chuẩn bị vị trí ký...');
+  const { cleanBody, sectPrXml } = cleanTrailingSignatureAndReflection(bodyContent);
 
-  const rawBody = docXml.slice(bodyStartIndex + bodyStartTag.length, bodyEndIndex);
-
-  onLog?.(">> Đang dọn dẹp và chuẩn bị vị trí ký...");
-  const { cleanBody, sectPrXml } = cleanTrailingSignatureAndReflection(rawBody);
-
-  const reflectionConfig: ReflectionSettings = {
-    enabled: true,
-    title: 'Rút kinh nghiệm',
-    contentLines: options.reflectionLines || 3,
-    approverTitle: (options.approverTitle as any) || 'TỔ TRƯỞNG KÝ DUYỆT',
-    approverName: options.approverName || '',
-    year: (options.signingDate instanceof Date ? format(options.signingDate, 'yyyy') : null) || '2026',
-    autoSigningDate: options.autoSigningDate !== false,
-    signingDateMode: options.signingDateMode || (options.autoSigningDate === false ? (options.customSigningDate ? 'custom' : 'blank') : 'auto'),
-    customSigningDate: options.customSigningDate,
-    showReflection: options.showReflection ?? false,
-    showSigningDate: options.showSigningDate !== false,
-    location: options.location || 'Đường Hào',
-    teacherName: options.teacherName || 'Phạm Đình Quang',
-    insertSignature: true,
-    signatureImage: options.signatureImage,
-    signatureSpace: options.signatureSpace || 'spacious'
-  };
-
+  const reflectionConfig = buildQuickSignReflectionConfig(options);
   const sigBlockXml = generateReflectionXml(
-    reflectionConfig, 
+    reflectionConfig,
     { font: 'Times New Roman', size: '28' },
     options.earliestTeachingDate || (options.signingDate instanceof Date ? options.signingDate : null),
     options.prepDate || new Date()
   );
 
-  const newDocXml = docXml.slice(0, bodyStartIndex + bodyStartTag.length) +
-                    cleanBody +
-                    sigBlockXml +
-                    sectPrXml +
-                    docXml.slice(bodyEndIndex);
+  const newDocXml =
+    docXml.slice(0, bodyOpenEnd) + cleanBody + sigBlockXml + sectPrXml + docXml.slice(bodyEndIndex);
 
   zip.file(documentXmlPath, newDocXml);
 
-  onLog?.(">> Hoàn tất ký giáo án!");
-  const output = await zip.generateAsync({
+  onLog?.('>> Hoàn tất ký giáo án!');
+  return zip.generateAsync({
     type: 'blob',
     mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
+}
 
-  return output;
+/**
+ * Merges multiple Word documents into a single .docx separated by page breaks,
+ * strips trailing signatures/reflections from every part, and appends ONE signature
+ * block at the very end using File 1's signing options & date.
+ */
+export async function signAndMergeWordDocuments(
+  files: Array<File | Blob>,
+  options: QuickSignOptions,
+  onLog?: (msg: string) => void
+): Promise<Blob> {
+  if (files.length === 0) {
+    throw new Error('Không có file giáo án nào để ký.');
+  }
+  if (files.length === 1) {
+    return signWordDocument(files[0], options, onLog);
+  }
+
+  onLog?.(`>> Đang mở và chuẩn hóa ${files.length} file để gộp ký...`);
+  const parts: Array<{ zip: JSZip; docXml: string; cleanBody: string; sectPrXml: string }> = [];
+
+  for (let i = 0; i < files.length; i++) {
+    const arrayBuffer = await files[i].arrayBuffer();
+    const zip = await JSZip.loadAsync(arrayBuffer);
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    if (!docXml) {
+      throw new Error(`Không đọc được nội dung văn bản (word/document.xml) ở File ${i + 1}.`);
+    }
+    const { bodyContent } = extractBodyRange(docXml);
+    const { cleanBody, sectPrXml } = cleanTrailingSignatureAndReflection(bodyContent);
+    parts.push({ zip, docXml, cleanBody, sectPrXml });
+  }
+
+  const state = await initBaseMergeState(parts[0].zip, parts[0].docXml);
+  let combinedBody = parts[0].cleanBody;
+
+  for (let i = 1; i < parts.length; i++) {
+    onLog?.(`>> Đang gộp File ${i + 1}/${parts.length}...`);
+    const mergedSecBody = await mergeSecondaryPartIntoBaseZip(
+      state,
+      parts[i].zip,
+      parts[i].docXml,
+      parts[i].cleanBody,
+      i
+    );
+    combinedBody += MERGE_PAGE_BREAK_XML + mergedSecBody;
+  }
+
+  flushMergeStateToZip(state);
+
+  onLog?.('>> Đang nhúng ảnh chữ ký duy nhất ở cuối file gộp...');
+  await embedSignatureToZip(state.baseZip, options.signatureImage);
+
+  const reflectionConfig = buildQuickSignReflectionConfig(options);
+  const sigBlockXml = generateReflectionXml(
+    reflectionConfig,
+    { font: 'Times New Roman', size: '28' },
+    options.earliestTeachingDate || (options.signingDate instanceof Date ? options.signingDate : null),
+    options.prepDate || new Date()
+  );
+
+  const { bodyOpenEnd, bodyEndIndex } = extractBodyRange(parts[0].docXml);
+  let beforeBody = parts[0].docXml.slice(0, bodyOpenEnd);
+  beforeBody = beforeBody.replace(/<w:document\b[^>]*>/, state.baseDocOpenTag);
+
+  let newDocXml =
+    beforeBody + combinedBody + sigBlockXml + parts[0].sectPrXml + parts[0].docXml.slice(bodyEndIndex);
+  newDocXml = ensureDocumentNamespaces(newDocXml);
+
+  state.baseZip.file('word/document.xml', newDocXml);
+
+  onLog?.(`>> Hoàn tất gộp & ký ${files.length} giáo án (1 chữ ký cuối theo File 1)!`);
+  return state.baseZip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
 }
 
