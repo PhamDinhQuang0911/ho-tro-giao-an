@@ -608,9 +608,9 @@ export async function applyHeaderFooterToZip(zip: JSZip, settings: HeaderFooterS
   const documentXmlPath = 'word/document.xml';
   let docXml = await zip.file(documentXmlPath)?.async('string');
   if (docXml) {
-    if (!docXml.includes('xmlns:r=')) {
-      docXml = docXml.replace('<w:document ', '<w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ');
-    }
+    docXml = ensureDocumentNamespaces(docXml, [
+      { prefix: 'xmlns:r', uri: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships' },
+    ]);
 
     if (docXml.includes('<w:sectPr')) {
       docXml = docXml.replace(/<w:sectPr([^>]*)>([\s\S]*?)<\/w:sectPr>/g, (_match, attrs, inner) => {
@@ -1022,117 +1022,314 @@ function generateScheduleTableXml(
   `;
 }
 
-function cleanTrailingSignatureAndReflection(bodyContent: string): { cleanBody: string; sectPrXml: string } {
-  let content = bodyContent.trimEnd();
+interface BodyXmlNode {
+  tag: string;
+  xml: string;
+  text: string;
+  norm: string;
+  hasMedia: boolean;
+  isEmpty: boolean;
+}
 
-  // 1. Extract trailing sectPr first so reflection/signatures are at the end
-  let sectPrXml = '';
-  const sectPrMatch = content.match(/<w:sectPr[^>]*>[\s\S]*?<\/w:sectPr>\s*$/);
-  if (sectPrMatch) {
-    sectPrXml = sectPrMatch[0];
-    content = content.slice(0, content.length - sectPrMatch[0].length).trimEnd();
+function stripVietnameseAccents(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[\s\u00A0\u200B\uFEFF]+/g, ' ')
+    .trim();
+}
+
+function splitTopLevelBodyNodes(bodyContent: string): BodyXmlNode[] {
+  const nodes: BodyXmlNode[] = [];
+  const len = bodyContent.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = bodyContent.indexOf('<', pos);
+    if (lt === -1) break;
+
+    if (bodyContent.startsWith('<!--', lt)) {
+      const endComment = bodyContent.indexOf('-->', lt + 4);
+      pos = endComment === -1 ? len : endComment + 3;
+      continue;
+    }
+
+    const gt = bodyContent.indexOf('>', lt);
+    if (gt === -1) break;
+
+    const rawTag = bodyContent.slice(lt, gt + 1);
+    if (rawTag.startsWith('<?') || rawTag.startsWith('<!') || rawTag.startsWith('</')) {
+      pos = gt + 1;
+      continue;
+    }
+
+    const tagNameMatch = rawTag.match(/^<([^\s/>]+)/);
+    if (!tagNameMatch) {
+      pos = gt + 1;
+      continue;
+    }
+    const tagName = tagNameMatch[1];
+
+    let nodeEnd = gt + 1;
+    if (!rawTag.endsWith('/>')) {
+      let depth = 1;
+      let cur = gt + 1;
+      while (cur < len && depth > 0) {
+        const nlt = bodyContent.indexOf('<', cur);
+        if (nlt === -1) {
+          cur = len;
+          break;
+        }
+        if (bodyContent.startsWith('<!--', nlt)) {
+          const endComment = bodyContent.indexOf('-->', nlt + 4);
+          cur = endComment === -1 ? len : endComment + 3;
+          continue;
+        }
+        const ngt = bodyContent.indexOf('>', nlt);
+        if (ngt === -1) {
+          cur = len;
+          break;
+        }
+        const innerTag = bodyContent.slice(nlt, ngt + 1);
+        if (!innerTag.startsWith('<?') && !innerTag.startsWith('<!') && !innerTag.endsWith('/>')) {
+          if (innerTag.startsWith('</')) {
+            const closeName = innerTag.slice(2, -1).split(/[\s>]/)[0];
+            if (closeName === tagName) depth--;
+          } else {
+            const openName = innerTag.slice(1, -1).split(/[\s>]/)[0];
+            if (openName === tagName) depth++;
+          }
+        }
+        cur = ngt + 1;
+      }
+      nodeEnd = cur;
+    }
+
+    const xml = bodyContent.slice(lt, nodeEnd);
+    const text = xml
+      .replace(/<\/(?:w:tc|w:tr|w:p)>|<w:(?:br|tab)\b[^>]*\/>/g, ' ')
+      .replace(/<[^>]+>/g, '')
+      .normalize('NFC')
+      .replace(/[\s\u00A0\u200B\uFEFF]+/g, ' ')
+      .trim();
+    const hasMedia = /<(?:w:drawing|w:pict|w:object|v:shape|a:blip)\b/.test(xml);
+    nodes.push({
+      tag: tagName,
+      xml,
+      text,
+      norm: stripVietnameseAccents(text),
+      hasMedia,
+      isEmpty: text === '' && !hasMedia,
+    });
+    pos = nodeEnd;
   }
 
-  // 2. Clean trailing empty paragraphs and previous signature/reflection tables
-  const patterns = [
-    /Rút\s*kinh\s*nghiệm/i,
-    /Ký\s*duyệt/i,
-    /Tổ\s*trưởng/i,
-    /Tổ\s*phó/i,
-    /GIÁO\s*VIÊN\s*THỰC\s*HIỆN/i,
-    /Người\s*soạn/i,
-    /Giáo\s*viên\s*giảng\s*dạy/i,
-    /Hiệu\s*trưởng/i,
-    /\.{10,}/
-  ];
+  return nodes;
+}
 
-  let changed = true;
-  while (changed) {
-    changed = false;
-    content = content.trimEnd();
+function isIgnorableEmptyOrMeta(node: BodyXmlNode): boolean {
+  return (
+    node.isEmpty ||
+    node.tag === 'w:bookmarkStart' ||
+    node.tag === 'w:bookmarkEnd' ||
+    node.tag === 'w:proofErr'
+  );
+}
 
-    if (content.endsWith('</w:p>')) {
-      const pStart = Math.max(content.lastIndexOf('<w:p '), content.lastIndexOf('<w:p>'));
-      if (pStart !== -1) {
-        const pXml = content.slice(pStart);
-        const text = pXml.replace(/<[^>]+>/g, '').trim();
-        if (text === '' || patterns.some(p => p.test(text))) {
-          content = content.slice(0, pStart);
-          changed = true;
-          continue;
-        }
+function isLessonContentNode(node: BodyXmlNode): boolean {
+  if (node.tag === 'w:tbl') {
+    if (node.norm.length > 700) return true;
+    return /\b(hoat dong cua|du kien san pham|nhiem vu|buoc 1|muc tieu|phu luc|bang tong hop|nang luc so|thiet bi day hoc|hoc lieu)\b/.test(
+      node.norm
+    );
+  }
+  if (node.tag === 'w:p') {
+    if (node.norm.length > 260 || node.norm.includes('|')) return true;
+    return /^(?:[ivx\d]+\s*[.)\-:]?\s*)?(?:hoat dong \d|muc tieu|tien trinh day hoc|huong dan ve nha|tu hoc o nha|bai tap ve nha|phu luc|bang tong hop|cung co|dan do|luyen tap|van dung|hinh thanh kien thuc|mo dau|khoi dong)\b/.test(
+      node.norm
+    );
+  }
+  return false;
+}
+
+function isSignatureAnchor(node: BodyXmlNode): boolean {
+  if (isLessonContentNode(node) || node.norm.length > 700) return false;
+  return (
+    /\b(ky\s*duyet|phe\s*duyet|duyet\s*cua\s*(?:to|bgh|ban\s*giam\s*hieu|hieu\s*truong)|xac\s*nhan\s*cua\s*(?:to|bgh|ban\s*giam\s*hieu)|tm\s*to\s*chuyen\s*mon|to\s*chuyen\s*mon\s*(?:ky\s*)?(?:phe\s*)?duyet|ban\s*giam\s*hieu\s*(?:ky\s*)?(?:phe\s*)?duyet|bgh\s*(?:ky\s*)?duyet)\b/.test(
+      node.norm
+    ) ||
+    /\b(to\s*truong|to\s*pho|ttcm|tpcm|hieu\s*truong|pho\s*hieu\s*truong|hieu\s*pho)\b/.test(node.norm) ||
+    /\b(giao\s*vien\s*(?:thuc\s*hien|soan|giang\s*day|bo\s*mon|day)|gv\s*(?:thuc\s*hien|soan|giang\s*day|bo\s*mon)|nguoi\s*soan|nguoi\s*lap\s*(?:ke\s*hoach|giao\s*an))\b/.test(
+      node.norm
+    ) ||
+    /\(\s*ky(?:\s*[,&]\s*|\s+va\s+)?(?:ghi\s*ro\s*ho\s*ten|ten|dong\s*dau)?\s*\)/.test(node.norm)
+  );
+}
+
+function isReflectionOrCommentAnchor(node: BodyXmlNode): boolean {
+  if (isLessonContentNode(node) || node.norm.length > 700) return false;
+  return (
+    /\b(rut\s*kinh\s*nghiem|kinh\s*nghiem\s*rut\s*ra|tu\s*rut\s*kinh\s*nghiem)\b/.test(node.norm) ||
+    /^(?:[ivx\d]+\s*[.)\-:]?\s*)?(?:nhan\s*xet|danh\s*gia\s*[,/\-&]\s*nhan\s*xet|gop\s*y\s*[,/\-&]?\s*nhan\s*xet|y\s*kien\s*(?:nhan\s*xet|gop\s*y|cua\s*(?:to|bgh|ban\s*giam\s*hieu))|dieu\s*chinh\s*(?:va\s*bo\s*sung\s*)?sau\s*(?:tiet|bai)\s*day|bo\s*sung\s*[,/\-&]?\s*dieu\s*chinh\s*sau\s*(?:tiet|bai)\s*day)\b/.test(
+      node.norm
+    ) ||
+    /\bnhan\s*xet\s*(?:[,/\-&]\s*(?:danh\s*gia|gop\s*y|rut\s*kinh\s*nghiem)\s*)?(?:cua\s*(?:to\s*(?:chuyen\s*mon|truong|pho)|bgh|ban\s*giam\s*hieu|hieu\s*truong)|sau\s*(?:tiet|bai)\s*day)\b/.test(
+      node.norm
+    ) ||
+    /\b(?:dieu\s*chinh|bo\s*sung)\s*(?:sau\s*(?:tiet|bai)\s*day)\b/.test(node.norm)
+  );
+}
+
+function isDateLocationLine(node: BodyXmlNode): boolean {
+  return (
+    node.tag === 'w:p' &&
+    node.norm.length <= 120 &&
+    /ngay\s*(?:\d{1,2}|\.{2,}|…+)\s*thang\s*(?:\d{1,2}|\.{2,}|…+)\s*nam\s*(?:\d{2,4}|\.{2,}|…+)/.test(
+      node.norm
+    )
+  );
+}
+
+function isBlankRuleOrDotsLine(node: BodyXmlNode): boolean {
+  if (node.hasMedia || node.text === '') return false;
+  const nonRuleChars = node.text.replace(/[\s.\u2026_\-–—:+*•·]/g, '');
+  const ruleCharCount = node.text.replace(/[^.\u2026_\-–—]/g, '').length;
+  if (nonRuleChars.length === 0 && ruleCharCount >= 3) {
+    return true;
+  }
+  return /(?:\.{5,}|\u2026{2,}|_{5,})/.test(node.text) && nonRuleChars.length <= 24;
+}
+
+function cleanTrailingSignatureAndReflection(bodyContent: string): { cleanBody: string; sectPrXml: string } {
+  const nodes = splitTopLevelBodyNodes(bodyContent);
+  let sectPrXml = '';
+
+  if (nodes.length > 0 && nodes[nodes.length - 1].tag === 'w:sectPr') {
+    sectPrXml = nodes.pop()!.xml;
+  }
+
+  let endIdx = nodes.length;
+  while (endIdx > 0 && isIgnorableEmptyOrMeta(nodes[endIdx - 1])) {
+    endIdx--;
+  }
+
+  let earliestAnchorIdx = -1;
+  let proseGap = 0;
+  const scanLimit = Math.max(0, endIdx - 35);
+
+  for (let i = endIdx - 1; i >= scanLimit; i--) {
+    const node = nodes[i];
+
+    if (isLessonContentNode(node)) {
+      break;
+    }
+
+    if (isSignatureAnchor(node) || isReflectionOrCommentAnchor(node)) {
+      earliestAnchorIdx = i;
+      proseGap = 0;
+      continue;
+    }
+
+    if (isIgnorableEmptyOrMeta(node) || isBlankRuleOrDotsLine(node) || isDateLocationLine(node)) {
+      continue;
+    }
+
+    if (node.tag === 'w:tbl') {
+      const cellCount = (node.xml.match(/<w:tc\b/g) || []).length;
+      if (cellCount <= 2 && node.norm.length <= 220) {
+        proseGap++;
+        if (proseGap > 5) break;
+        continue;
       }
-    } else if (content.endsWith('</w:tbl>')) {
-      const tblStart = Math.max(content.lastIndexOf('<w:tbl '), content.lastIndexOf('<w:tbl>'));
-      if (tblStart !== -1) {
-        const tblXml = content.slice(tblStart);
-        const text = tblXml.replace(/<[^>]+>/g, '').trim();
-        if (text === '' || patterns.some(p => p.test(text))) {
-          content = content.slice(0, tblStart);
-          changed = true;
-          continue;
-        }
-      }
+      break;
+    }
+
+    if (node.norm.length > 160) {
+      break;
+    }
+
+    proseGap++;
+    if (proseGap > 5) {
+      break;
     }
   }
 
-  return { cleanBody: content, sectPrXml };
+  let cutIdx = endIdx;
+  if (earliestAnchorIdx !== -1) {
+    cutIdx = earliestAnchorIdx;
+    while (
+      cutIdx > 0 &&
+      (isIgnorableEmptyOrMeta(nodes[cutIdx - 1]) ||
+        isBlankRuleOrDotsLine(nodes[cutIdx - 1]) ||
+        isDateLocationLine(nodes[cutIdx - 1]))
+    ) {
+      cutIdx--;
+    }
+  } else {
+    while (cutIdx > 0 && (isIgnorableEmptyOrMeta(nodes[cutIdx - 1]) || isBlankRuleOrDotsLine(nodes[cutIdx - 1]))) {
+      cutIdx--;
+    }
+  }
+
+  const cleanBody = nodes
+    .slice(0, cutIdx)
+    .map(n => n.xml)
+    .join('');
+
+  return { cleanBody, sectPrXml };
 }
 
 function cleanLeadingHeader(bodyContent: string): string {
-  const headerPatterns = [
-    /Tuần\s*:/i,
-    /Tiết\s*PPCT\s*:/i,
-    /Ngày\s*soạn\s*:/i,
-    /Lớp/i,
-    /Ngày\s*dạy/i
-  ];
+  const nodes = splitTopLevelBodyNodes(bodyContent);
+  let cutIdx = 0;
+  const limit = Math.min(nodes.length, 12);
 
-  let cleanBodyContent = bodyContent;
-  let changed = true;
+  while (cutIdx < limit) {
+    const node = nodes[cutIdx];
+    if (node.tag === 'w:sectPr') break;
 
-  while (changed) {
-    changed = false;
+    if (isIgnorableEmptyOrMeta(node)) {
+      cutIdx++;
+      continue;
+    }
 
-    const pPlain = cleanBodyContent.indexOf('<w:p>');
-    const pAttr = cleanBodyContent.indexOf('<w:p ');
-    const pCandidates = [pPlain, pAttr].filter(idx => idx !== -1);
-    const pStart = pCandidates.length > 0 ? Math.min(...pCandidates) : -1;
-
-    const tblPlain = cleanBodyContent.indexOf('<w:tbl>');
-    const tblAttr = cleanBodyContent.indexOf('<w:tbl ');
-    const tblCandidates = [tblPlain, tblAttr].filter(idx => idx !== -1);
-    const tblStart = tblCandidates.length > 0 ? Math.min(...tblCandidates) : -1;
-
-    let elementStart = -1;
-    let elementEnd = -1;
-
-    if (pStart !== -1 && (tblStart === -1 || pStart < tblStart)) {
-      const closeIdx = cleanBodyContent.indexOf('</w:p>', pStart);
-      if (closeIdx !== -1) {
-        elementStart = pStart;
-        elementEnd = closeIdx + 6;
+    if (node.tag === 'w:tbl') {
+      const isScheduleTbl =
+        node.norm.length <= 900 &&
+        (/\bngay\s*day\b/.test(node.norm) ||
+          /\btiet\s*(?:ppct|khgd|tkb)\b/.test(node.norm) ||
+          (/\btuan\b/.test(node.norm) && /\blop\b/.test(node.norm)) ||
+          (/\btuan\s*:/.test(node.norm) && /\bngay\s*soan\s*:/.test(node.norm)));
+      if (isScheduleTbl) {
+        cutIdx++;
+        continue;
       }
-    } else if (tblStart !== -1) {
-      const closeIdx = cleanBodyContent.indexOf('</w:tbl>', tblStart);
-      if (closeIdx !== -1) {
-        elementStart = tblStart;
-        elementEnd = closeIdx + 8;
+      break;
+    }
+
+    if (node.tag === 'w:p' && node.norm.length <= 220) {
+      const isHeaderPara =
+        /\btuan\s*:/.test(node.norm) ||
+        /\btiet\s*(?:ppct|khgd)?\s*:/.test(node.norm) ||
+        /\bngay\s*soan\s*:/.test(node.norm) ||
+        /\bngay\s*day\s*:/.test(node.norm) ||
+        /^lop\s*:/.test(node.norm);
+      if (isHeaderPara) {
+        cutIdx++;
+        continue;
       }
     }
 
-    if (elementStart !== -1 && elementStart < 100 && elementEnd > elementStart) {
-      const elementContent = cleanBodyContent.slice(elementStart, elementEnd);
-      const plainText = elementContent.replace(/<[^>]+>/g, '');
-
-      if (headerPatterns.some(pattern => pattern.test(plainText)) || plainText.trim() === '') {
-        cleanBodyContent = cleanBodyContent.slice(elementEnd);
-        changed = true;
-      }
-    }
+    break;
   }
 
-  return cleanBodyContent;
+  return nodes
+    .slice(cutIdx)
+    .map(n => n.xml)
+    .join('');
 }
 
 function getXmlAttr(tag: string, attrName: string): string | null {
@@ -1174,13 +1371,15 @@ const DRAWING_NAMESPACES = [
 ];
 
 function ensureDocumentNamespaces(docXml: string, namespaces = DRAWING_NAMESPACES): string {
-  let result = docXml;
-  for (const ns of namespaces) {
-    if (!result.includes(`${ns.prefix}=`)) {
-      result = result.replace('<w:document', `<w:document ${ns.prefix}="${ns.uri}"`);
+  return docXml.replace(/<w:document\b[^>]*>/, (openTag) => {
+    let updated = openTag;
+    for (const ns of namespaces) {
+      if (!new RegExp(`\\b${escapeRegExp(ns.prefix)}=`).test(updated)) {
+        updated = updated.replace(/>$/, ` ${ns.prefix}="${ns.uri}">`);
+      }
     }
-  }
-  return result;
+    return updated;
+  });
 }
 
 interface PreparedDocxPart {
@@ -1349,13 +1548,17 @@ async function initBaseMergeState(baseZip: JSZip, baseDocXml: string): Promise<B
   };
 }
 
-function mergeDocOpenTagNamespaces(baseOpenTag: string, secDocXml: string): string {
-  const secOpenMatch = secDocXml.match(/<w:document\b[^>]*>/);
+function mergeRootOpenTagNamespaces(
+  baseOpenTag: string,
+  secXml: string,
+  tagName = 'w:document'
+): string {
+  const secOpenMatch = secXml.match(new RegExp(`<${escapeRegExp(tagName)}\\b[^>]*>`));
   if (!secOpenMatch) return baseOpenTag;
   const secOpenTag = secOpenMatch[0];
   let updated = baseOpenTag;
 
-  const xmlnsRe = /\b(xmlns:[a-zA-Z0-9_-]+)="([^"]*)"/g;
+  const xmlnsRe = /\b(xmlns(?::[a-zA-Z0-9_-]+)?)="([^"]*)"/g;
   let m: RegExpExecArray | null;
   while ((m = xmlnsRe.exec(secOpenTag)) !== null) {
     const attrName = m[1];
@@ -1412,7 +1615,7 @@ async function mergeSecondaryPartIntoBaseZip(
   let secBody = rawSecBody;
 
   // 1. Merge namespaces and mc:Ignorable onto base <w:document>
-  state.baseDocOpenTag = mergeDocOpenTagNamespaces(state.baseDocOpenTag, secDocXml);
+  state.baseDocOpenTag = mergeRootOpenTagNamespaces(state.baseDocOpenTag, secDocXml, 'w:document');
 
   // 2. Merge missing <Default> extensions from secondary [Content_Types].xml
   const secCtXml = await secZip.file('[Content_Types].xml')?.async('string');
@@ -1578,12 +1781,15 @@ async function mergeSecondaryPartIntoBaseZip(
     tag.replace(/\bw:id="(\d+)"/, (_m, num) => `w:id="${parseInt(num, 10) + idOffset}"`)
   );
 
-  // 5. Merge word/numbering.xml (preserving <w:abstractNum> strictly before <w:num>)
+  // 5. Merge word/numbering.xml (preserving <w:abstractNum> strictly before <w:num> & root namespaces)
   const secNumberingXml = await secZip.file('word/numbering.xml')?.async('string');
   if (secNumberingXml) {
     if (state.numberingXml === null) {
-      state.numberingXml =
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>';
+      const secNumOpen = secNumberingXml.match(/<w:numbering\b[^>]*>/);
+      const safeNumOpen = secNumOpen
+        ? secNumOpen[0].replace(/\s*\/>$/, '>')
+        : '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">';
+      state.numberingXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>${safeNumOpen}</w:numbering>`;
       if (!state.contentTypesXml.includes('PartName="/word/numbering.xml"')) {
         state.contentTypesXml = appendBeforeClosingRoot(
           state.contentTypesXml,
@@ -1601,6 +1807,9 @@ async function mergeSecondaryPartIntoBaseZip(
       }
     } else {
       state.numberingXml = normalizeXmlRootForAppend(state.numberingXml, 'w:numbering');
+      state.numberingXml = state.numberingXml.replace(/<w:numbering\b[^>]*>/, (baseTag) =>
+        mergeRootOpenTagNamespaces(baseTag, secNumberingXml, 'w:numbering')
+      );
     }
 
     const abstractNumMap = new Map<string, string>();
@@ -1674,6 +1883,9 @@ async function mergeSecondaryPartIntoBaseZip(
   const secStylesXml = await secZip.file('word/styles.xml')?.async('string');
   if (state.stylesXml && secStylesXml) {
     state.stylesXml = normalizeXmlRootForAppend(state.stylesXml, 'w:styles');
+    state.stylesXml = state.stylesXml.replace(/<w:styles\b[^>]*>/, (baseTag) =>
+      mergeRootOpenTagNamespaces(baseTag, secStylesXml, 'w:styles')
+    );
     const styleBlockRe = /<w:style\b[^>]*>[\s\S]*?<\/w:style>/g;
     const newStyleBlocks: string[] = [];
     let sm: RegExpExecArray | null;
